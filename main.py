@@ -589,7 +589,8 @@ async def on_ready() -> None:
 
     try:
         synced = await bot.tree.sync()
-        print(f"[Slash] Synced {len(synced)} application command(s).")
+        names = ", ".join(c.name for c in synced)
+        print(f"[Slash] Synced {len(synced)} application command(s): {names}")
     except Exception as exc:
         print(f"[Slash] Sync failed: {exc}")
 
@@ -861,6 +862,10 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
     if target_channel is None:
         return "❌ No occupied voice channels found."
 
+    perms = target_channel.permissions_for(guild.me)
+    if not perms.connect or not perms.speak:
+        return f"❌ Missing Connect/Speak permission in **{target_channel.name}**."
+
     st.hayat_playing = True
     we_connected = False
     vc: discord.VoiceClient | None = None
@@ -895,19 +900,35 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
                 st.now_playing = None
 
             done = asyncio.Event()
+            play_error: Exception | None = None
 
             def _after(err) -> None:
+                nonlocal play_error
                 if err:
+                    play_error = err
                     print(f"[Hayat] Playback error {guild.name}/{vc.channel.name}: {err}")
                 bot.loop.call_soon_threadsafe(done.set)
 
+            started = asyncio.get_running_loop().time()
             vc.play(discord.FFmpegPCMAudio(HAYAT_FILE), after=_after)
             if not test_mode:
                 st.hayat_count += 1
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
+            elapsed = asyncio.get_running_loop().time() - started
 
-        print(f"[Hayat] Played in {guild.name}/{target_channel.name} ({st.hayat_count}/{HAYAT_MAX_PER_DAY} today).")
-        return f"✅ Played `hayat.mp3` in **{target_channel.name}**."
+            if play_error:
+                return f"❌ Hayat playback error: {play_error}"
+
+            # Give Discord's voice client/jitter buffer time to flush the ~1s clip
+            # before tearing down the voice connection.
+            if we_connected and not st.adhan_playing:
+                await asyncio.sleep(1.0)
+
+        print(
+            f"[Hayat] Played in {guild.name}/{target_channel.name} "
+            f"({elapsed:.2f}s, {st.hayat_count}/{HAYAT_MAX_PER_DAY} today)."
+        )
+        return f"✅ Played `hayat.mp3` in **{target_channel.name}** ({elapsed:.2f}s)."
 
     except asyncio.TimeoutError:
         print(f"[Hayat] Timed out in {guild.name}/{target_channel.name}")
@@ -1253,6 +1274,60 @@ def _toggle_hayat(guild_id: int) -> str:
     return f"{emoji} Hayat auto drop-ins **{label}**.\n{_hayat_status_text(guild_id)}"
 
 
+async def _adhan_time_response(
+    guild_id:    int,
+    governorate: str | None = None,
+) -> tuple[str | None, discord.Embed | None]:
+    """
+    Shared handler for !adhan-time and /adhan-time.
+    Returns (error_text, embed). Exactly one is non-None.
+    """
+    st = _gs(guild_id)
+    updated = False
+
+    if governorate is not None and governorate.strip():
+        resolved = _resolve_governorate(governorate)
+        if resolved is None:
+            return (
+                "❌ Unknown Egyptian governorate. Examples: `Cairo`, `Alexandria`, `Giza`, `Aswan`, `Suez`.",
+                None,
+            )
+        st.adhan_gov = resolved
+        _persisted_settings.setdefault(str(guild_id), {})["adhan_gov"] = resolved
+        _save_guild_settings()
+        updated = True
+
+    gov_key = st.adhan_gov
+    name_en, name_ar, _, _ = EGYPT_GOVERNORATES[gov_key]
+    times = await asyncio.get_running_loop().run_in_executor(None, _prayer_times_today, gov_key)
+
+    title = (
+        f"🕌 Adhan Governorate Updated: {name_en} ({name_ar})"
+        if updated
+        else f"🕌 Adhan Times — {name_en} ({name_ar})"
+    )
+    embed = discord.Embed(title=title, colour=discord.Colour.gold())
+    if times:
+        embed.description = "\n".join(
+            f"{PRAYER_ARABIC[p]}: **{times[p]}**" for p in PRAYER_NAMES if p in times
+        )
+    else:
+        embed.description = "⚠️ Could not fetch prayer times right now. Will retry automatically."
+    embed.set_footer(text=f"Date: {_cairo_today()} · Africa/Cairo")
+    return None, embed
+
+
+@bot.command(name="adhan-time", aliases=["adhantime", "adhan"])
+@commands.guild_only()
+async def cmd_adhan_time(ctx: commands.Context, *, governorate: str = "") -> None:
+    """!adhan-time [governorate] — view or set the Egyptian governorate for Adhan."""
+    err, embed = await _adhan_time_response(ctx.guild.id, governorate or None)
+    if err:
+        await ctx.send(err)
+    else:
+        await ctx.send(embed=embed)
+
+
 @bot.command(name="hayat")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
@@ -1510,38 +1585,11 @@ async def slash_adhan_time(
         return
 
     await interaction.response.defer()
-    st = _gs(interaction.guild.id)
-    updated = False
-
-    if governorate is not None:
-        resolved = _resolve_governorate(governorate)
-        if resolved is None:
-            await interaction.followup.send(
-                "❌ Unknown Egyptian governorate. Please pick one from the autocomplete suggestions."
-            )
-            return
-        st.adhan_gov = resolved
-        _persisted_settings.setdefault(str(interaction.guild.id), {})["adhan_gov"] = resolved
-        _save_guild_settings()
-        updated = True
-
-    gov_key = st.adhan_gov
-    name_en, name_ar, _, _ = EGYPT_GOVERNORATES[gov_key]
-    times = await asyncio.get_running_loop().run_in_executor(None, _prayer_times_today, gov_key)
-
-    title = (
-        f"🕌 Adhan Governorate Updated: {name_en} ({name_ar})"
-        if updated
-        else f"🕌 Adhan Times — {name_en} ({name_ar})"
-    )
-    embed = discord.Embed(title=title, colour=discord.Colour.gold())
-    if times:
-        schedule = "\n".join(f"{PRAYER_ARABIC[p]}: **{times[p]}**" for p in PRAYER_NAMES if p in times)
-        embed.description = schedule
+    err, embed = await _adhan_time_response(interaction.guild.id, governorate)
+    if err:
+        await interaction.followup.send(err)
     else:
-        embed.description = "⚠️ Could not fetch prayer times right now. Will retry automatically."
-    embed.set_footer(text=f"Date: {_cairo_today()} · Africa/Cairo")
-    await interaction.followup.send(embed=embed)
+        await interaction.followup.send(embed=embed)
 
 
 @slash_adhan_time.autocomplete("governorate")
