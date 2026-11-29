@@ -4,7 +4,7 @@
 # yt-dlp[default]    → pulls in yt-dlp-ejs (required for YouTube since v2025.11.12)
 #                      Without yt-dlp-ejs you get the JS runtime warning and 403s.
 discord.py[voice]>=2.7.1
-davey>=0.2.0
+davey>=0.1.0,<0.2.0
 yt-dlp[default]>=2025.11.12
 python-dotenv>=1.0.0
 requests>=2.31.0
