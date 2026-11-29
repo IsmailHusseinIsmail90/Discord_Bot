@@ -915,7 +915,15 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
                 bot.loop.call_soon_threadsafe(done.set)
 
             started = asyncio.get_running_loop().time()
-            vc.play(discord.FFmpegPCMAudio(HAYAT_FILE), after=_after)
+            # Pad short clips with 2s of trailing silence so Discord's voice
+            # client actually delivers the audio before the stream ends.
+            vc.play(
+                discord.FFmpegPCMAudio(
+                    HAYAT_FILE,
+                    options='-af "apad=pad_dur=2"',
+                ),
+                after=_after,
+            )
             if not test_mode:
                 st.hayat_count += 1
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
@@ -924,10 +932,8 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             if play_error:
                 return f"❌ Hayat playback error: {play_error}"
 
-            # Give Discord's voice client/jitter buffer time to flush the ~1s clip
-            # before tearing down the voice connection.
-            if we_connected and not st.adhan_playing:
-                await asyncio.sleep(1.0)
+            # Extra grace period to let the voice gateway flush buffered packets.
+            await asyncio.sleep(1.5)
 
         print(
             f"[Hayat] Played in {guild.name}/{target_channel.name} "
