@@ -1369,6 +1369,9 @@ async def _cmd_hayat_error(ctx: commands.Context, error: Exception) -> None:
 @commands.has_permissions(administrator=True)
 async def cmd_voicediag(ctx: commands.Context) -> None:
     """!voicediag — diagnose voice playback issues."""
+    import io
+    import logging
+
     lines: list[str] = ["**🔧 Voice Diagnostics**\n"]
 
     # 1. discord.py & davey versions
@@ -1406,6 +1409,17 @@ async def cmd_voicediag(ctx: commands.Context) -> None:
     lines.append(f"\n**Connecting to {ctx.author.voice.channel.name}…**")
     msg = await ctx.send("\n".join(lines))
 
+    # Capture discord voice/gateway debug logs during this diagnostic
+    log_buf = io.StringIO()
+    handler = logging.StreamHandler(log_buf)
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter("%(name)s: %(message)s"))
+    watched_loggers = [logging.getLogger(n) for n in ("discord.gateway", "discord.voice_state", "discord.player")]
+    prev_levels = [lg.level for lg in watched_loggers]
+    for lg in watched_loggers:
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(handler)
+
     vc = ctx.guild.voice_client
     we_connected = False
     try:
@@ -1415,17 +1429,11 @@ async def cmd_voicediag(ctx: commands.Context) -> None:
         elif vc.channel != ctx.author.voice.channel:
             await vc.move_to(ctx.author.voice.channel)
 
-        lines.append(f"• Connected: **{vc.is_connected()}** ✅")
-        lines.append(f"• Opus loaded: **{discord.opus.is_loaded()}**")
-        lines.append(f"• Latency: **{vc.latency * 1000:.0f}ms** (avg **{vc.average_latency * 1000:.0f}ms**)")
-        lines.append(f"• Endpoint: `{vc.endpoint or 'unknown'}`")
+        # Give DAVE/MLS handshake 1.5s to complete before starting tone
+        await asyncio.sleep(1.5)
 
-        conn = getattr(vc, "_connection", None)
-        if conn is not None:
-            dave_ver = getattr(conn, "dave_protocol_version", "n/a")
-            dave_sess = getattr(conn, "dave_session", None)
-            dave_ready = getattr(dave_sess, "ready", False) if dave_sess else False
-            lines.append(f"• Mode: `{getattr(conn, 'mode', 'n/a')}` · DAVE v`{dave_ver}` (ready={dave_ready})")
+        lines.append(f"• Connected: **{vc.is_connected()}** ✅")
+        lines.append(f"• Endpoint: `{vc.endpoint or 'unknown'}`")
 
         me_voice = ctx.guild.me.voice
         if me_voice:
@@ -1455,20 +1463,46 @@ async def cmd_voicediag(ctx: commands.Context) -> None:
         await asyncio.wait_for(done.wait(), timeout=10)
         elapsed = asyncio.get_running_loop().time() - started
 
+        conn = getattr(vc, "_connection", None)
+        lines.append(f"• Opus loaded (after play): **{discord.opus.is_loaded()}**")
+        lines.append(f"• Latency (after play): **{vc.latency * 1000:.0f}ms**")
+        if conn is not None:
+            dave_ver   = getattr(conn, "dave_protocol_version", "n/a")
+            dave_sess  = getattr(conn, "dave_session", None)
+            dave_ready = getattr(dave_sess, "ready", False) if dave_sess else False
+            dave_epoch = getattr(dave_sess, "epoch", "n/a") if dave_sess else "n/a"
+            can_enc    = getattr(conn, "can_encrypt", "n/a")
+            lines.append(
+                f"• Mode: `{getattr(conn, 'mode', 'n/a')}` · "
+                f"DAVE v`{dave_ver}` (ready=**{dave_ready}**, epoch=`{dave_epoch}`, can_encrypt=**{can_enc}**)"
+            )
+
         if play_err:
             lines.append(f"• Playback: **error** ❌ — `{play_err}`")
         else:
             lines.append(f"• Playback: **completed** ✅ ({elapsed:.2f}s)")
-            lines.append("\nIf you heard a beep → voice works, issue is with specific files.")
-            lines.append("If silence → check server_mute above, or WispByte UDP / DAVE state.")
 
     except Exception as exc:
         lines.append(f"\n❌ Error: `{exc}`")
     finally:
+        for lg, prev in zip(watched_loggers, prev_levels):
+            lg.removeHandler(handler)
+            lg.setLevel(prev)
         if we_connected and vc and vc.is_connected():
             await vc.disconnect()
 
-    await msg.edit(content="\n".join(lines))
+    logs_text = log_buf.getvalue().strip()
+    if logs_text:
+        # Keep tail within Discord's 2000-char limit
+        relevant = "\n".join(
+            l for l in logs_text.splitlines()
+            if any(k in l.lower() for k in ("dave", "mls", "voice", "opus", "packet", "error", "warn", "ready", "session", "transition"))
+        ) or logs_text
+        if len(relevant) > 800:
+            relevant = relevant[-800:]
+        lines.append(f"\n**Voice logs:**\n```\n{relevant}\n```")
+
+    await msg.edit(content="\n".join(lines)[:1990])
 
 
 @bot.command(name="help", aliases=["h"])
