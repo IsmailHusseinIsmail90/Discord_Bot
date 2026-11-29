@@ -1364,6 +1364,113 @@ async def _cmd_hayat_error(ctx: commands.Context, error: Exception) -> None:
         raise error
 
 
+@bot.command(name="voicediag")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cmd_voicediag(ctx: commands.Context) -> None:
+    """!voicediag — diagnose voice playback issues."""
+    lines: list[str] = ["**🔧 Voice Diagnostics**\n"]
+
+    # 1. discord.py & davey versions
+    lines.append(f"• `discord.py`: **{discord.__version__}**")
+    try:
+        import davey  # type: ignore
+        lines.append(f"• `davey`: **{davey.__version__}** ✅")
+    except ImportError:
+        lines.append("• `davey`: **not installed** ❌ (voice E2EE will fail)")
+    try:
+        import nacl  # type: ignore
+        lines.append(f"• `PyNaCl`: **{nacl.__version__}** ✅")
+    except ImportError:
+        lines.append("• `PyNaCl`: **not installed** ❌")
+
+    # 2. ffmpeg check
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-version"],
+            capture_output=True, text=True, timeout=5,
+        )
+        ver = result.stdout.split("\n")[0] if result.stdout else "unknown"
+        lines.append(f"• `ffmpeg`: **{ver}** ✅")
+    except FileNotFoundError:
+        lines.append("• `ffmpeg`: **not found** ❌ (voice playback impossible)")
+    except Exception as exc:
+        lines.append(f"• `ffmpeg`: **error** — {exc}")
+
+    # 3. Voice client state
+    if not ctx.author.voice:
+        lines.append("\n⚠️ Join a voice channel first, then re-run.")
+        await ctx.send("\n".join(lines))
+        return
+
+    lines.append(f"\n**Connecting to {ctx.author.voice.channel.name}…**")
+    msg = await ctx.send("\n".join(lines))
+
+    vc = ctx.guild.voice_client
+    we_connected = False
+    try:
+        if vc is None or not vc.is_connected():
+            vc = await ctx.author.voice.channel.connect()
+            we_connected = True
+        elif vc.channel != ctx.author.voice.channel:
+            await vc.move_to(ctx.author.voice.channel)
+
+        lines.append(f"• Connected: **{vc.is_connected()}** ✅")
+        lines.append(f"• Opus loaded: **{discord.opus.is_loaded()}**")
+        lines.append(f"• Latency: **{vc.latency * 1000:.0f}ms** (avg **{vc.average_latency * 1000:.0f}ms**)")
+        lines.append(f"• Endpoint: `{vc.endpoint or 'unknown'}`")
+
+        conn = getattr(vc, "_connection", None)
+        if conn is not None:
+            dave_ver = getattr(conn, "dave_protocol_version", "n/a")
+            dave_sess = getattr(conn, "dave_session", None)
+            dave_ready = getattr(dave_sess, "ready", False) if dave_sess else False
+            lines.append(f"• Mode: `{getattr(conn, 'mode', 'n/a')}` · DAVE v`{dave_ver}` (ready={dave_ready})")
+
+        me_voice = ctx.guild.me.voice
+        if me_voice:
+            lines.append(
+                f"• Bot voice state: server_mute=**{me_voice.mute}**, "
+                f"self_mute=**{me_voice.self_mute}**, suppress=**{me_voice.suppress}**"
+            )
+
+        # 4. Test: generate a 3-second 440Hz tone with ffmpeg (no file needed)
+        lines.append("\n**Playing 3s test tone (440Hz)…**")
+        await msg.edit(content="\n".join(lines))
+
+        done = asyncio.Event()
+        play_err = None
+
+        def _after(err) -> None:
+            nonlocal play_err
+            play_err = err
+            bot.loop.call_soon_threadsafe(done.set)
+
+        started = asyncio.get_running_loop().time()
+        source = discord.FFmpegPCMAudio(
+            "sine=frequency=440:duration=3",
+            before_options="-f lavfi",
+        )
+        vc.play(source, after=_after)
+        await asyncio.wait_for(done.wait(), timeout=10)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        if play_err:
+            lines.append(f"• Playback: **error** ❌ — `{play_err}`")
+        else:
+            lines.append(f"• Playback: **completed** ✅ ({elapsed:.2f}s)")
+            lines.append("\nIf you heard a beep → voice works, issue is with specific files.")
+            lines.append("If silence → check server_mute above, or WispByte UDP / DAVE state.")
+
+    except Exception as exc:
+        lines.append(f"\n❌ Error: `{exc}`")
+    finally:
+        if we_connected and vc and vc.is_connected():
+            await vc.disconnect()
+
+    await msg.edit(content="\n".join(lines))
+
+
 @bot.command(name="help", aliases=["h"])
 async def cmd_help(ctx: commands.Context) -> None:
     """!help — show all available commands."""
