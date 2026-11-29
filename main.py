@@ -39,6 +39,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 from enum import Enum
 from zoneinfo import ZoneInfo
 
@@ -429,11 +430,13 @@ class YTDLPSource(discord.PCMAudio):
             resolved  = _make_query(query)
             ytdlp_cmd = [
                 sys.executable, "-m", "yt_dlp",
+                "--no-simulate",
+                "--quiet",
+                "--no-warnings",
                 "--format",      "bestaudio/best",
                 "--no-playlist",
-                "--no-warnings",
-                "--print",       "%(title)s",   # first stdout line → title
-                "-o",            "-",            # remaining bytes → audio
+                "--print",       "%(title)s",   # written to stderr when -o - is used
+                "-o",            "-",            # raw audio bytes → stdout
                 *_cookies_args(),
                 resolved,
             ]
@@ -441,21 +444,28 @@ class YTDLPSource(discord.PCMAudio):
             ytdlp = subprocess.Popen(
                 ytdlp_cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
 
-            # Read the title line byte-by-byte (minimal buffering).
-            title_bytes = b""
-            while True:
-                ch = ytdlp.stdout.read(1)
-                if not ch or ch == b"\n":
-                    break
-                title_bytes += ch
-            title = title_bytes.decode("utf-8", errors="replace").strip() or query
+            # With `-o -`, yt-dlp writes --print output to stderr so stdout stays pure media bytes.
+            first_line = ytdlp.stderr.readline().decode("utf-8", errors="replace").strip()
+            if not first_line or first_line.startswith("ERROR:"):
+                rest = ytdlp.stderr.read().decode("utf-8", errors="replace").strip()
+                err_msg = "\n".join(p for p in (first_line, rest) if p) or "yt-dlp failed to resolve audio."
+                try:
+                    ytdlp.kill()
+                    ytdlp.wait(timeout=3)
+                except Exception:
+                    pass
+                raise RuntimeError(err_msg)
+
+            title = first_line or query
+            # Drain any trailing stderr output so the pipe buffer cannot block yt-dlp.
+            threading.Thread(target=ytdlp.stderr.read, daemon=True).start()
 
             ffmpeg = subprocess.Popen(
                 _ffmpeg_cmd(volume),
-                stdin=ytdlp.stdout,    # audio bytes start immediately after the title line
+                stdin=ytdlp.stdout,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
