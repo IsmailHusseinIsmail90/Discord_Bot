@@ -576,6 +576,11 @@ async def _next_track(guild: discord.Guild, gen: int) -> None:
 @bot.event
 async def on_ready() -> None:
     print(f"Logged in as {bot.user}")
+    try:
+        import davey  # type: ignore
+        print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
+    except ImportError:
+        print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
     if _cookies_ok():
         print("[yt-dlp] cookies.txt found — authenticated mode active.")
     else:

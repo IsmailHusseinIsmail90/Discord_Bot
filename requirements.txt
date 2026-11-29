@@ -1,9 +1,11 @@
 # Install with:  pip install -r requirements.txt
 #
-# discord.py[voice]  → pulls in PyNaCl (required for voice)
+# discord.py[voice]  → pulls in PyNaCl + davey (required for Discord DAVE voice E2EE)
 # yt-dlp[default]    → pulls in yt-dlp-ejs (required for YouTube since v2025.11.12)
 #                      Without yt-dlp-ejs you get the JS runtime warning and 403s.
-discord.py[voice]>=2.3.2
+discord.py[voice]>=2.7.1
+davey>=0.2.0
 yt-dlp[default]>=2025.11.12
 python-dotenv>=1.0.0
 requests>=2.31.0
+tzdata>=2024.1
