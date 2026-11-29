@@ -1,0 +1,1185 @@
+"""
+Discord bot — music + adhan.
+
+Install (run once):
+    pip install "discord.py[voice]" "yt-dlp[default]" python-dotenv requests
+
+YouTube cookies (required on server IPs):
+    Export cookies.txt from a browser logged into YouTube using the
+    "Get cookies.txt LOCALLY" Chrome/Firefox extension, place the file
+    next to this script and restart the bot.
+
+Adhan notifications:
+    Create a Discord role named exactly "Prayer" on your server.
+    Members with that role will be pinged at each prayer time in #general.
+    If the role does not exist the bot falls back to a plain text notification.
+
+Commands (prefix ! or slash /):
+    play <URL or search>  — play or queue a track
+    pause / resume / skip / stop
+    queue                 — show the queue
+    nowplaying            — show the current track
+    volume [0-200]        — get or set volume (takes effect on next track)
+    shuffle               — randomise the queue
+    loop [off|track|queue]— set loop mode
+    clearqueue            — empty the queue without stopping playback
+    inspire               — random motivational quote
+    cookies               — check YouTube cookies status
+    help                  — show this list
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import datetime
+import os
+import random
+import re
+import subprocess
+import sys
+from enum import Enum
+from zoneinfo import ZoneInfo
+
+import discord
+import requests
+from discord import app_commands
+from discord.ext import commands, tasks
+from discord.ext.commands import CommandNotFound
+from dotenv import load_dotenv
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Bot                                                                        │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states    = True
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Constants                                                                  │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+CAIRO_TZ      = ZoneInfo("Africa/Cairo")
+BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
+ADHAN_FILE    = os.path.join(BASE_DIR, "الأذان المكي.mp3")
+COOKIES_FILE  = os.path.join(BASE_DIR, "cookies.txt")
+
+ADHAN_TIMEOUT = 600   # seconds before adhan playback wait is force-aborted
+IDLE_TIMEOUT  = 300   # seconds of empty-channel silence before auto-disconnect
+
+PRAYER_NAMES  = ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
+PRAYER_ARABIC = {
+    "Fajr":    "🌅 الفجر",
+    "Dhuhr":   "☀️ الظهر",
+    "Asr":     "🌤️ العصر",
+    "Maghrib": "🌇 المغرب",
+    "Isha":    "🌙 العشاء",
+}
+
+# Name of the Discord role to ping at prayer time.
+# Create this role on your server; members subscribe to receive adhan pings.
+PRAYER_ROLE_NAME = "Prayer"
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Enums                                                                      │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+class LoopMode(Enum):
+    OFF   = "off"
+    TRACK = "track"
+    QUEUE = "queue"
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Per-guild state                                                            │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+class GuildState:
+    """All mutable playback state for one Discord guild."""
+
+    def __init__(self) -> None:
+        self.lock:        asyncio.Lock             = asyncio.Lock()
+        self.queue:       collections.deque[dict]  = collections.deque()
+        self.now_playing: dict | None              = None   # {"url": ..., "title": ...}
+        self.volume:      float                    = 1.0    # 0.0 – 2.0
+        self.loop_mode:   LoopMode                 = LoopMode.OFF
+        self.idle_since:  datetime.datetime | None = None
+
+
+_state: dict[int, GuildState] = {}
+
+def _gs(guild_id: int) -> GuildState:
+    """Return (or lazily create) the GuildState for the given guild ID."""
+    if guild_id not in _state:
+        _state[guild_id] = GuildState()
+    return _state[guild_id]
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Caches                                                                     │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+_prayer_cache: dict = {}   # {"date": "DD-MM-YYYY", "times": {name: "HH:MM"}}
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Pure helpers                                                               │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+def _cookies_ok() -> bool:
+    """Return True if a non-empty cookies.txt file exists next to the script."""
+    return os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
+
+
+def _cairo_hhmm() -> str:
+    """Current time in Cairo as 'HH:MM' (matches AlAdhan API format)."""
+    return datetime.datetime.now(tz=CAIRO_TZ).strftime("%H:%M")
+
+
+def _is_url(text: str) -> bool:
+    return bool(re.match(r"https?://", text.strip()))
+
+
+def _make_query(text: str) -> str:
+    """Return a yt-dlp query: URL unchanged, plain text wrapped as ytsearch1:."""
+    t = text.strip()
+    return t if _is_url(t) else f"ytsearch1:{t}"
+
+
+def _get_quote() -> str:
+    data = requests.get("https://zenquotes.io/api/random", timeout=10).json()
+    return f"\"{data[0]['q']}\" — {data[0]['a']}"
+
+
+def _prayer_times_today() -> dict[str, str]:
+    """
+    Return {prayer_name: 'HH:MM'} for Cairo using the AlAdhan REST API.
+    Result is cached for the calendar day so the API is called at most once/day.
+    Falls back to the previous day's times on network error.
+    """
+    today = datetime.datetime.now(tz=CAIRO_TZ).strftime("%d-%m-%Y")
+    if _prayer_cache.get("date") == today:
+        return _prayer_cache["times"]
+    try:
+        resp = requests.get(
+            "https://api.aladhan.com/v1/timingsByCity",
+            params={"city": "Cairo", "country": "EG", "method": "5"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        raw   = resp.json()["data"]["timings"]
+        # Strip optional trailing timezone label e.g. "05:30 (EET)" → "05:30"
+        times = {p: raw[p].split()[0] for p in PRAYER_NAMES}
+        _prayer_cache.update({"date": today, "times": times})
+        print(f"[Adhan] Prayer times for {today}: {times}")
+        return times
+    except Exception as exc:
+        print(f"[Adhan] Could not fetch prayer times: {exc}")
+        return _prayer_cache.get("times", {})
+
+
+def _prayer_mention(guild: discord.Guild) -> str:
+    """
+    Return a mention string for the Prayer role on this guild.
+    Falls back to the plain string '@everyone' if the role does not exist.
+    """
+    role = discord.utils.get(guild.roles, name=PRAYER_ROLE_NAME)
+    return role.mention if role else "@everyone"
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  yt-dlp / subprocess helpers                                                │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+def _cookies_args() -> list[str]:
+    return ["--cookies", COOKIES_FILE] if _cookies_ok() else []
+
+
+def _ffmpeg_cmd(volume: float = 1.0) -> list[str]:
+    """
+    Build an FFmpeg command that reads audio from stdin and writes s16le PCM
+    to stdout. Volume is applied by the -af volume filter entirely in C,
+    avoiding per-frame Python allocations.
+    """
+    vol = min(max(volume, 0.0), 2.0)
+    return [
+        "ffmpeg",
+        "-i", "pipe:0",
+        "-af", f"volume={vol:.4f}",
+        "-f", "s16le",
+        "-ar", "48000",
+        "-ac", "2",
+        "-loglevel", "quiet",
+        "pipe:1",
+    ]
+
+
+def _yt_update() -> None:
+    """
+    Update yt-dlp[default] (includes the yt-dlp-ejs JS shim required for
+    YouTube since v2025.11.12) inside a fully isolated child process.
+
+    Running pip inside the bot process inflates RSS permanently because
+    Python's allocator never returns freed blocks to the OS. Using Popen
+    keeps all of pip's memory in the child; the OS reclaims it on exit.
+    """
+    try:
+        import yt_dlp
+        print(f"[yt-dlp] {yt_dlp.version.__version__} — checking for updates…")
+    except Exception:
+        print("[yt-dlp] Not importable — skipping update.")
+        return
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pip", "install", "-qU", "yt-dlp[default]"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _, stderr = proc.communicate(timeout=180)
+        if proc.returncode == 0:
+            try:
+                import importlib
+                import yt_dlp.version as _v
+                importlib.reload(_v)
+                print(f"[yt-dlp] updated → {_v.__version__}")
+            except Exception:
+                print("[yt-dlp] updated (version reload failed)")
+        else:
+            print(f"[yt-dlp] update failed: {(stderr or '').strip()}")
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        print("[yt-dlp] update timed out")
+    except Exception as exc:
+        print(f"[yt-dlp] auto-update skipped: {exc}")
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  YTDLPSource                                                                │
+# │                                                                             │
+# │  Architecture:                                                              │
+# │    yt-dlp stdout ──► (title line read) ──► ffmpeg stdin ──► PCMAudio       │
+# │                                                                             │
+# │  A single yt-dlp subprocess writes the title as its first stdout line      │
+# │  (via --print %(title)s) then streams audio bytes. We consume the title    │
+# │  line, then hand the file descriptor to ffmpeg as its stdin. This gives    │
+# │  us the track title and audio from ONE subprocess instead of two,          │
+# │  halving the peak child-process memory per !play.                          │
+# │                                                                             │
+# │  FFmpeg never makes HTTP requests (no session-locked 403 errors).          │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+class YTDLPSource(discord.PCMAudio):
+    """PCM audio source: yt-dlp | ffmpeg pipeline."""
+
+    def __init__(
+        self,
+        ytdlp_proc:  subprocess.Popen,
+        ffmpeg_proc: subprocess.Popen,
+        title:       str,
+        url:         str,
+    ) -> None:
+        super().__init__(ffmpeg_proc.stdout)
+        self._ytdlp  = ytdlp_proc
+        self._ffmpeg = ffmpeg_proc
+        self.title   = title
+        self.url     = url
+
+    @classmethod
+    async def from_url(cls, query: str, volume: float = 1.0) -> YTDLPSource:
+        """
+        Resolve `query` (URL or keyword), extract the title, start the
+        yt-dlp → ffmpeg pipe, and return a ready-to-play source.
+        Everything blocking runs in an executor thread.
+        """
+        loop = asyncio.get_running_loop()
+
+        def _spawn() -> tuple[subprocess.Popen, subprocess.Popen, str]:
+            resolved  = _make_query(query)
+            ytdlp_cmd = [
+                sys.executable, "-m", "yt_dlp",
+                "--format",      "bestaudio/best",
+                "--no-playlist",
+                "--no-warnings",
+                "--print",       "%(title)s",   # first stdout line → title
+                "-o",            "-",            # remaining bytes → audio
+                *_cookies_args(),
+                resolved,
+            ]
+
+            ytdlp = subprocess.Popen(
+                ytdlp_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            # Read the title line byte-by-byte (minimal buffering).
+            title_bytes = b""
+            while True:
+                ch = ytdlp.stdout.read(1)
+                if not ch or ch == b"\n":
+                    break
+                title_bytes += ch
+            title = title_bytes.decode("utf-8", errors="replace").strip() or query
+
+            ffmpeg = subprocess.Popen(
+                _ffmpeg_cmd(volume),
+                stdin=ytdlp.stdout,    # audio bytes start immediately after the title line
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            ytdlp.stdout.close()       # transfer fd ownership to ffmpeg
+            return ytdlp, ffmpeg, title
+
+        ytdlp_proc, ffmpeg_proc, title = await loop.run_in_executor(None, _spawn)
+        return cls(ytdlp_proc, ffmpeg_proc, title, query)
+
+    def cleanup(self) -> None:
+        """Kill ffmpeg first (drains its stdin pipe), then yt-dlp, then super."""
+        for proc in (self._ffmpeg, self._ytdlp):
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            except Exception:
+                pass
+        super().cleanup()
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Voice helpers                                                              │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+async def _ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
+    """Connect to / move to the invoking user's voice channel."""
+    if not ctx.author.voice:
+        await ctx.send("You must be in a voice channel first.")
+        return None
+    vc: discord.VoiceClient | None = ctx.guild.voice_client
+    try:
+        if vc is None or not vc.is_connected():
+            return await ctx.author.voice.channel.connect()
+        if vc.channel != ctx.author.voice.channel:
+            await vc.move_to(ctx.author.voice.channel)
+        return vc
+    except Exception as exc:
+        await ctx.send(f"Could not join voice channel: {exc}")
+        return None
+
+
+def _stop_vc(vc: discord.VoiceClient) -> None:
+    """Stop playback; discord.py calls source.cleanup() automatically."""
+    if vc.is_playing() or vc.is_paused():
+        vc.stop()
+
+
+def _reset_guild(guild_id: int) -> None:
+    """Clear all playback state for a guild (called on disconnect / manual kick)."""
+    st = _gs(guild_id)
+    st.queue.clear()
+    st.now_playing = None
+    st.loop_mode   = LoopMode.OFF
+    st.idle_since  = None
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Queue logic                                                                │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+async def _advance_queue(guild: discord.Guild) -> None:
+    """
+    Play the next item in the queue according to the current loop mode.
+    Must be called while holding st.lock. Uses iteration, not recursion,
+    so a run of failed tracks cannot stack-overflow.
+    """
+    st = _gs(guild.id)
+    vc: discord.VoiceClient | None = guild.voice_client
+
+    if vc is None or not vc.is_connected():
+        st.now_playing = None
+        return
+
+    # Apply loop mode before consuming the queue
+    if st.loop_mode == LoopMode.TRACK and st.now_playing:
+        st.queue.appendleft(dict(st.now_playing))
+    elif st.loop_mode == LoopMode.QUEUE and st.now_playing:
+        st.queue.append(dict(st.now_playing))
+
+    while st.queue:
+        item = st.queue.popleft()
+        try:
+            source = await YTDLPSource.from_url(item["url"], volume=st.volume)
+        except Exception as exc:
+            print(f"[Queue:{guild.id}] Skipping '{item.get('title', item['url'])}': {exc}")
+            continue
+
+        st.now_playing = {"url": item["url"], "title": source.title}
+
+        def _after(err, _guild: discord.Guild = guild) -> None:
+            if err:
+                print(f"[Player:{_guild.id}] {err}")
+            asyncio.run_coroutine_threadsafe(_next_track(_guild), bot.loop)
+
+        vc.play(source, after=_after)
+        return
+
+    st.now_playing = None
+
+
+async def _next_track(guild: discord.Guild) -> None:
+    """Acquire the guild lock and advance the queue. Called from the after= thread."""
+    st = _gs(guild.id)
+    async with st.lock:
+        await _advance_queue(guild)
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Bot events                                                                 │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+@bot.event
+async def on_ready() -> None:
+    print(f"Logged in as {bot.user}")
+    if _cookies_ok():
+        print("[yt-dlp] cookies.txt found — authenticated mode active.")
+    else:
+        print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
+        print("         Place 'cookies.txt' next to main.py and restart.")
+
+    try:
+        synced = await bot.tree.sync()
+        print(f"[Slash] Synced {len(synced)} application command(s).")
+    except Exception as exc:
+        print(f"[Slash] Sync failed: {exc}")
+
+    # Run pip update in a thread; _yt_update uses Popen so pip memory
+    # stays in the child process and is freed on exit (no RSS inflation).
+    asyncio.get_running_loop().run_in_executor(None, _yt_update)
+
+    if not check_prayer_times.is_running():
+        check_prayer_times.start()
+    if not check_idle.is_running():
+        check_idle.start()
+
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author == bot.user:
+        return
+    await bot.process_commands(message)
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: Exception) -> None:
+    if isinstance(error, CommandNotFound):
+        return
+    raise error
+
+
+@bot.event
+async def on_disconnect() -> None:
+    print("[Gateway] Disconnected — will attempt to reconnect…")
+
+
+@bot.event
+async def on_resumed() -> None:
+    print("[Gateway] Session resumed.")
+
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after:  discord.VoiceState,
+) -> None:
+    guild = member.guild
+
+    # ── Bot was disconnected from voice ───────────────────────────────────────
+    if member == bot.user and before.channel and not after.channel:
+        vc: discord.VoiceClient | None = guild.voice_client
+        if vc is not None:
+            # VoiceClient still exists → discord.py is mid-reconnect. Leave it.
+            print(f"[Voice] Transient disconnect in {guild.name} — reconnecting…")
+            return
+        # VoiceClient is gone → genuinely disconnected; safe to clear state.
+        _reset_guild(guild.id)
+        print(f"[Voice] Bot disconnected from {guild.name} — state cleared.")
+        return
+
+    # ── Track when bot's channel becomes empty (for auto-disconnect timer) ────
+    if before.channel and before.channel != after.channel:
+        humans = [m for m in before.channel.members if not m.bot]
+        vc     = guild.voice_client
+        if vc and vc.channel == before.channel and not humans:
+            _gs(guild.id).idle_since = datetime.datetime.utcnow()
+        elif humans:
+            _gs(guild.id).idle_since = None
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Background tasks                                                           │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+@tasks.loop(seconds=30)
+async def check_idle() -> None:
+    """Auto-disconnect from voice channels that have been empty for IDLE_TIMEOUT."""
+    for guild in bot.guilds:
+        vc = guild.voice_client
+        if not vc or not vc.is_connected():
+            continue
+
+        humans = [m for m in vc.channel.members if not m.bot]
+        st     = _gs(guild.id)
+
+        if not humans:
+            if st.idle_since is None:
+                st.idle_since = datetime.datetime.utcnow()
+            elapsed = (datetime.datetime.utcnow() - st.idle_since).total_seconds()
+            if elapsed >= IDLE_TIMEOUT:
+                _stop_vc(vc)
+                await vc.disconnect()
+                _reset_guild(guild.id)
+                print(f"[Idle] Auto-disconnected from {guild.name} ({IDLE_TIMEOUT}s empty).")
+        else:
+            st.idle_since = None
+
+
+@check_idle.before_loop
+async def _before_idle() -> None:
+    await bot.wait_until_ready()
+
+
+@tasks.loop(minutes=1)
+async def check_prayer_times() -> None:
+    """
+    Fire at each of the five daily prayer times for Cairo.
+
+    For each guild:
+      1. Ping the "Prayer" role (or @everyone as fallback) in #general.
+      2. Play الأذان المكي.mp3 in every occupied voice channel simultaneously.
+      3. After the adhan, post a resume hint if music was interrupted.
+    """
+    time_now = _cairo_hhmm()
+    times    = _prayer_times_today()
+
+    prayer = next((n for n, t in times.items() if t == time_now), None)
+    if prayer is None:
+        return
+
+    arabic = PRAYER_ARABIC[prayer]
+    print(f"[Adhan] {arabic} ({time_now})")
+
+    adhan_exists = os.path.exists(ADHAN_FILE)
+    if not adhan_exists:
+        print(f"[Adhan] Sound file missing: '{ADHAN_FILE}'")
+
+    for guild in bot.guilds:
+
+        # ── Text announcement ─────────────────────────────────────────────────
+        text_ch = (
+            discord.utils.get(guild.text_channels, name="🖐general")
+            or discord.utils.get(guild.text_channels, name="عام")
+            or next(
+                (ch for ch in guild.text_channels
+                 if ch.permissions_for(guild.me).send_messages),
+                None,
+            )
+        )
+        if text_ch:
+            mention = _prayer_mention(guild)
+            try:
+                await text_ch.send(
+                    f"{mention}\n"
+                    f"🕌 حان وقت {arabic} — {time_now}\n"
+                    f"اللهم اجعلنا من المحافظين على الصلاة 🤲"
+                )
+            except discord.Forbidden:
+                print(f"[Adhan] No send permission in #{text_ch.name} ({guild.name})")
+            except Exception as exc:
+                print(f"[Adhan] Text error in {guild.name}: {exc}")
+
+        # ── Voice: play adhan in every occupied channel simultaneously ─────────
+        if not adhan_exists:
+            continue
+
+        occupied = [
+            ch for ch in guild.voice_channels
+            if any(not m.bot for m in ch.members)
+        ]
+        if not occupied:
+            continue
+
+        existing_vc: discord.VoiceClient | None = guild.voice_client
+        coros = []
+
+        for channel in occupied:
+            we_connected = False
+            vc = None
+            try:
+                if existing_vc and existing_vc.is_connected():
+                    if existing_vc.channel.id != channel.id:
+                        await existing_vc.move_to(channel)
+                    vc = existing_vc
+                else:
+                    vc = await channel.connect()
+                    we_connected = True
+            except Exception as exc:
+                print(f"[Adhan] Cannot connect to {guild.name}/{channel.name}: {exc}")
+                continue
+
+            coros.append(_adhan_in_channel(vc, guild, channel, we_connected))
+
+        if coros:
+            await asyncio.gather(*coros, return_exceptions=True)
+
+        # ── Post-adhan resume hint ────────────────────────────────────────────
+        st = _gs(guild.id)
+        if st.now_playing and text_ch:
+            try:
+                q_hint = f" ({len(st.queue)} more in queue)" if st.queue else ""
+                await text_ch.send(
+                    f"⏸ تم إيقاف الموسيقى للأذان{q_hint}.\n"
+                    f"اكتب `!play {st.now_playing['url']}` لاستئناف "
+                    f"**{st.now_playing['title']}**."
+                )
+            except Exception:
+                pass
+
+
+@check_prayer_times.before_loop
+async def _before_prayer() -> None:
+    await bot.wait_until_ready()
+
+
+async def _adhan_in_channel(
+    vc:           discord.VoiceClient,
+    guild:        discord.Guild,
+    channel:      discord.VoiceChannel,
+    we_connected: bool,
+) -> None:
+    """Play ADHAN_FILE in one voice channel, holding the guild lock throughout."""
+    st = _gs(guild.id)
+    async with st.lock:
+        try:
+            _stop_vc(vc)
+            done = asyncio.Event()
+
+            def _after(err) -> None:
+                if err:
+                    print(f"[Adhan] Playback error {guild.name}/{channel.name}: {err}")
+                bot.loop.call_soon_threadsafe(done.set)
+
+            vc.play(discord.FFmpegPCMAudio(ADHAN_FILE), after=_after)
+            # Timeout prevents a silent ffmpeg crash from hanging the task forever
+            await asyncio.wait_for(done.wait(), timeout=ADHAN_TIMEOUT)
+
+        except asyncio.TimeoutError:
+            print(f"[Adhan] Timed out in {guild.name}/{channel.name}")
+        except Exception as exc:
+            print(f"[Adhan] {guild.name}/{channel.name}: {exc}")
+        finally:
+            if we_connected and vc.is_connected():
+                await vc.disconnect()
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Shared play logic                                                          │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+async def _do_play(
+    guild:   discord.Guild,
+    channel: discord.abc.Messageable,
+    vc:      discord.VoiceClient,
+    query:   str,
+) -> None:
+    """
+    Core play/queue logic shared by the prefix !play and slash /play commands.
+    `channel` is any object with a .send() method (text channel or interaction).
+    """
+    st = _gs(guild.id)
+
+    async with st.lock:
+        msg = await channel.send("🔍 Fetching audio…")
+        try:
+            source = await YTDLPSource.from_url(query, volume=st.volume)
+        except Exception as exc:
+            err = str(exc)
+            if any(k in err.lower() for k in ("sign in", "bot", "login", "confirm")):
+                await msg.edit(content=(
+                    "❌ YouTube blocked the request (bot detection).\n\n"
+                    "**Fix:** place `cookies.txt` next to `main.py` and restart.\n"
+                    "Export it with the **Get cookies.txt LOCALLY** extension while\n"
+                    "logged into YouTube, then run `!cookies` to confirm."
+                ))
+            else:
+                await msg.edit(content=f"❌ Could not start playback: {err}")
+            return
+
+        if vc.is_playing() or vc.is_paused():
+            st.queue.append({"url": source.url, "title": source.title})
+            source.cleanup()
+            await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {source.title}")
+            return
+
+        st.now_playing = {"url": source.url, "title": source.title}
+        st.idle_since  = None
+
+        def _after(err, _guild: discord.Guild = guild) -> None:
+            if err:
+                print(f"[Player:{_guild.id}] {err}")
+            asyncio.run_coroutine_threadsafe(_next_track(_guild), bot.loop)
+
+        vc.play(source, after=_after)
+        await msg.edit(content=f"▶ Now playing: **{source.title}**")
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Prefix commands                                                            │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+@bot.command(name="play", aliases=["p"])
+async def cmd_play(ctx: commands.Context, *, query: str = "") -> None:
+    """!play <URL or search terms> — play or queue a track."""
+    if not query:
+        await ctx.send("Usage: `!play <YouTube URL or search terms>`")
+        return
+    vc = await _ensure_voice(ctx)
+    if vc:
+        await _do_play(ctx.guild, ctx.channel, vc, query)
+
+
+@bot.command(name="skip", aliases=["s"])
+async def cmd_skip(ctx: commands.Context) -> None:
+    """!skip — skip the current track."""
+    vc = ctx.guild.voice_client
+    st = _gs(ctx.guild.id)
+    if vc and (vc.is_playing() or vc.is_paused()):
+        title = st.now_playing["title"] if st.now_playing else "current track"
+        _stop_vc(vc)
+        await ctx.send(f"⏭ Skipped **{title}**.")
+    else:
+        await ctx.send("Nothing is playing.")
+
+
+@bot.command(name="pause")
+async def cmd_pause(ctx: commands.Context) -> None:
+    """!pause — pause playback."""
+    vc = ctx.guild.voice_client
+    st = _gs(ctx.guild.id)
+    if vc and vc.is_playing():
+        vc.pause()
+        await ctx.send("⏸ Paused.")
+    elif vc and vc.is_paused():
+        await ctx.send("Already paused — use `!resume` to continue.")
+    elif not vc or not vc.is_connected():
+        await ctx.send("I'm not in a voice channel.")
+    else:
+        tip = f"\nUse `!play {st.now_playing['url']}` to restart." if st.now_playing else ""
+        await ctx.send(f"Nothing is playing right now.{tip}")
+
+
+@bot.command(name="resume", aliases=["r"])
+async def cmd_resume(ctx: commands.Context) -> None:
+    """!resume — resume paused playback."""
+    vc = ctx.guild.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await ctx.send("▶ Resumed.")
+    elif vc and vc.is_playing():
+        await ctx.send("Already playing.")
+    else:
+        await ctx.send("Nothing to resume.")
+
+
+@bot.command(name="stop")
+async def cmd_stop(ctx: commands.Context) -> None:
+    """!stop — stop, clear the queue, and disconnect."""
+    vc = ctx.guild.voice_client
+    if vc:
+        _stop_vc(vc)
+        await vc.disconnect()
+        _reset_guild(ctx.guild.id)
+        await ctx.send("⏹ Stopped and disconnected.")
+    else:
+        await ctx.send("I'm not in a voice channel.")
+
+
+@bot.command(name="queue", aliases=["q"])
+async def cmd_queue(ctx: commands.Context) -> None:
+    """!queue — show the current queue."""
+    st = _gs(ctx.guild.id)
+    if not st.now_playing and not st.queue:
+        await ctx.send("The queue is empty.")
+        return
+    lines: list[str] = []
+    if st.now_playing:
+        tag = f" [{st.loop_mode.value}]" if st.loop_mode != LoopMode.OFF else ""
+        lines.append(f"▶ **Now playing{tag}:** {st.now_playing['title']}")
+    for i, item in enumerate(st.queue, 1):
+        lines.append(f"`{i}.` {item['title']}")
+    text = "\n".join(lines)
+    if len(text) > 1900:
+        text = text[:1900] + f"\n… and {len(st.queue)} more."
+    await ctx.send(text)
+
+
+@bot.command(name="nowplaying", aliases=["np"])
+async def cmd_nowplaying(ctx: commands.Context) -> None:
+    """!nowplaying — show what's currently playing."""
+    st = _gs(ctx.guild.id)
+    vc = ctx.guild.voice_client
+    if st.now_playing and vc and (vc.is_playing() or vc.is_paused()):
+        state = "⏸ Paused" if vc.is_paused() else "▶ Playing"
+        loop  = f" · loop: `{st.loop_mode.value}`" if st.loop_mode != LoopMode.OFF else ""
+        await ctx.send(
+            f"{state}{loop}: **{st.now_playing['title']}**\n"
+            f"<{st.now_playing['url']}>"
+        )
+    else:
+        await ctx.send("Nothing is playing right now.")
+
+
+@bot.command(name="volume", aliases=["vol", "v"])
+async def cmd_volume(ctx: commands.Context, level: str = "") -> None:
+    """!volume [0-200] — get or set playback volume."""
+    st = _gs(ctx.guild.id)
+    if not level:
+        await ctx.send(f"🔊 Current volume: **{int(st.volume * 100)}%**")
+        return
+    try:
+        val = int(level)
+        if not 0 <= val <= 200:
+            raise ValueError
+    except ValueError:
+        await ctx.send("Usage: `!volume <0–200>` (100 = default)")
+        return
+    st.volume = val / 100.0
+    await ctx.send(
+        f"🔊 Volume set to **{val}%**.\n"
+        f"-# Takes effect on the next track (volume is baked into ffmpeg at stream start)."
+    )
+
+
+@bot.command(name="shuffle")
+async def cmd_shuffle(ctx: commands.Context) -> None:
+    """!shuffle — randomise the queue."""
+    st = _gs(ctx.guild.id)
+    if len(st.queue) < 2:
+        await ctx.send("Need at least 2 tracks in the queue to shuffle.")
+        return
+    lst = list(st.queue)
+    random.shuffle(lst)
+    st.queue = collections.deque(lst)
+    await ctx.send(f"🔀 Shuffled {len(st.queue)} tracks.")
+
+
+@bot.command(name="loop", aliases=["l"])
+async def cmd_loop(ctx: commands.Context, mode: str = "") -> None:
+    """!loop [off|track|queue] — set the loop mode."""
+    st      = _gs(ctx.guild.id)
+    mapping = {m.value: m for m in LoopMode}
+    if not mode:
+        await ctx.send(
+            f"Current loop mode: `{st.loop_mode.value}`\n"
+            "Use `!loop off`, `!loop track`, or `!loop queue`."
+        )
+        return
+    if mode.lower() not in mapping:
+        await ctx.send("Valid modes: `off`, `track`, `queue`.")
+        return
+    st.loop_mode = mapping[mode.lower()]
+    labels = {
+        LoopMode.OFF:   "🔁 Loop **off**.",
+        LoopMode.TRACK: "🔂 Looping **current track**.",
+        LoopMode.QUEUE: "🔁 Looping **entire queue**.",
+    }
+    await ctx.send(labels[st.loop_mode])
+
+
+@bot.command(name="clearqueue", aliases=["cq"])
+async def cmd_clearqueue(ctx: commands.Context) -> None:
+    """!clearqueue — clear the queue without stopping the current track."""
+    st    = _gs(ctx.guild.id)
+    count = len(st.queue)
+    st.queue.clear()
+    await ctx.send(f"🗑 Cleared **{count}** track(s) from the queue.")
+
+
+@bot.command(name="inspire")
+async def cmd_inspire(ctx: commands.Context) -> None:
+    """!inspire — get a random inspirational quote."""
+    await ctx.send(_get_quote())
+
+
+@bot.command(name="cookies")
+async def cmd_cookies(ctx: commands.Context) -> None:
+    """!cookies — check whether cookies.txt is loaded."""
+    if _cookies_ok():
+        await ctx.send("✅ `cookies.txt` loaded — authenticated YouTube extraction active.")
+    else:
+        await ctx.send(
+            "⚠️ No `cookies.txt` found.\n\n"
+            "1. Install **Get cookies.txt LOCALLY** in Chrome/Firefox.\n"
+            "2. Log into YouTube in that browser.\n"
+            "3. Export → `cookies.txt` → place it next to `main.py`.\n"
+            "4. Restart the bot."
+        )
+
+
+@bot.command(name="help", aliases=["h"])
+async def cmd_help(ctx: commands.Context) -> None:
+    """!help — show all available commands."""
+    embed = discord.Embed(title="🤖 Bot Commands", colour=discord.Colour.blurple())
+    embed.add_field(
+        name="🎵 Music",
+        value=(
+            "`!play <URL or search>` — play or queue a track\n"
+            "`!pause` / `!resume` / `!skip` / `!stop`\n"
+            "`!queue` — view the queue\n"
+            "`!nowplaying` — show the current track\n"
+            "`!volume [0-200]` — get or set volume\n"
+            "`!shuffle` — randomise the queue\n"
+            "`!loop [off|track|queue]` — set loop mode\n"
+            "`!clearqueue` — empty the queue"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="✨ Other",
+        value=(
+            "`!inspire` — random motivational quote\n"
+            "`!cookies` — check YouTube cookie status\n"
+            "`!help` — show this message"
+        ),
+        inline=False,
+    )
+    embed.set_footer(text="All commands also available as /slash commands.")
+    await ctx.send(embed=embed)
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Slash commands                                                             │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+@bot.tree.command(name="play", description="Play or queue a YouTube track (URL or search terms)")
+@app_commands.describe(query="YouTube URL or search terms")
+async def slash_play(interaction: discord.Interaction, query: str) -> None:
+    await interaction.response.defer()
+    if not interaction.user.voice:
+        await interaction.followup.send("You must be in a voice channel first.")
+        return
+    vc = interaction.guild.voice_client
+    try:
+        if vc is None or not vc.is_connected():
+            vc = await interaction.user.voice.channel.connect()
+        elif vc.channel != interaction.user.voice.channel:
+            await vc.move_to(interaction.user.voice.channel)
+    except Exception as exc:
+        await interaction.followup.send(f"Could not join voice channel: {exc}")
+        return
+    await _do_play(interaction.guild, interaction.channel, vc, query)
+
+
+@bot.tree.command(name="skip", description="Skip the current track")
+async def slash_skip(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client
+    st = _gs(interaction.guild.id)
+    if vc and (vc.is_playing() or vc.is_paused()):
+        title = st.now_playing["title"] if st.now_playing else "current track"
+        _stop_vc(vc)
+        await interaction.response.send_message(f"⏭ Skipped **{title}**.")
+    else:
+        await interaction.response.send_message("Nothing is playing.")
+
+
+@bot.tree.command(name="pause", description="Pause playback")
+async def slash_pause(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client
+    if vc and vc.is_playing():
+        vc.pause()
+        await interaction.response.send_message("⏸ Paused.")
+    elif vc and vc.is_paused():
+        await interaction.response.send_message("Already paused.")
+    else:
+        await interaction.response.send_message("Nothing is playing.")
+
+
+@bot.tree.command(name="resume", description="Resume paused playback")
+async def slash_resume(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await interaction.response.send_message("▶ Resumed.")
+    else:
+        await interaction.response.send_message("Nothing to resume.")
+
+
+@bot.tree.command(name="stop", description="Stop playback and disconnect")
+async def slash_stop(interaction: discord.Interaction) -> None:
+    vc = interaction.guild.voice_client
+    if vc:
+        _stop_vc(vc)
+        await vc.disconnect()
+        _reset_guild(interaction.guild.id)
+        await interaction.response.send_message("⏹ Stopped and disconnected.")
+    else:
+        await interaction.response.send_message("I'm not in a voice channel.")
+
+
+@bot.tree.command(name="queue", description="Show the current queue")
+async def slash_queue(interaction: discord.Interaction) -> None:
+    st = _gs(interaction.guild.id)
+    if not st.now_playing and not st.queue:
+        await interaction.response.send_message("The queue is empty.")
+        return
+    lines: list[str] = []
+    if st.now_playing:
+        lines.append(f"▶ **Now playing:** {st.now_playing['title']}")
+    for i, item in enumerate(st.queue, 1):
+        lines.append(f"`{i}.` {item['title']}")
+    text = "\n".join(lines)
+    if len(text) > 1900:
+        text = text[:1900] + "\n…"
+    await interaction.response.send_message(text)
+
+
+@bot.tree.command(name="nowplaying", description="Show what's currently playing")
+async def slash_nowplaying(interaction: discord.Interaction) -> None:
+    st = _gs(interaction.guild.id)
+    vc = interaction.guild.voice_client
+    if st.now_playing and vc and (vc.is_playing() or vc.is_paused()):
+        state = "⏸ Paused" if vc.is_paused() else "▶ Playing"
+        await interaction.response.send_message(
+            f"{state}: **{st.now_playing['title']}**\n<{st.now_playing['url']}>"
+        )
+    else:
+        await interaction.response.send_message("Nothing is playing right now.")
+
+
+@bot.tree.command(name="volume", description="Get or set playback volume (0–200)")
+@app_commands.describe(level="Volume level (0–200, default 100)")
+async def slash_volume(interaction: discord.Interaction, level: int | None = None) -> None:
+    st = _gs(interaction.guild.id)
+    if level is None:
+        await interaction.response.send_message(
+            f"🔊 Current volume: **{int(st.volume * 100)}%**"
+        )
+        return
+    if not 0 <= level <= 200:
+        await interaction.response.send_message("Volume must be between 0 and 200.")
+        return
+    st.volume = level / 100.0
+    await interaction.response.send_message(
+        f"🔊 Volume set to **{level}%**.\n"
+        f"-# Takes effect on the next track."
+    )
+
+
+@bot.tree.command(name="shuffle", description="Shuffle the queue")
+async def slash_shuffle(interaction: discord.Interaction) -> None:
+    st = _gs(interaction.guild.id)
+    if len(st.queue) < 2:
+        await interaction.response.send_message("Need at least 2 tracks to shuffle.")
+        return
+    lst = list(st.queue)
+    random.shuffle(lst)
+    st.queue = collections.deque(lst)
+    await interaction.response.send_message(f"🔀 Shuffled **{len(st.queue)}** tracks.")
+
+
+@bot.tree.command(name="loop", description="Set the loop mode")
+@app_commands.describe(mode="Loop mode")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Off",   value="off"),
+    app_commands.Choice(name="Track", value="track"),
+    app_commands.Choice(name="Queue", value="queue"),
+])
+async def slash_loop(interaction: discord.Interaction, mode: str) -> None:
+    st = _gs(interaction.guild.id)
+    st.loop_mode = {m.value: m for m in LoopMode}[mode]
+    labels = {
+        LoopMode.OFF:   "🔁 Loop **off**.",
+        LoopMode.TRACK: "🔂 Looping **current track**.",
+        LoopMode.QUEUE: "🔁 Looping **entire queue**.",
+    }
+    await interaction.response.send_message(labels[st.loop_mode])
+
+
+@bot.tree.command(name="inspire", description="Get a random inspirational quote")
+async def slash_inspire(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    await interaction.followup.send(_get_quote())
+
+
+@bot.tree.command(name="help", description="Show all available commands")
+async def slash_help(interaction: discord.Interaction) -> None:
+    embed = discord.Embed(title="🤖 Bot Commands", colour=discord.Colour.blurple())
+    embed.add_field(
+        name="🎵 Music",
+        value=(
+            "`/play <query>` — play or queue a track\n"
+            "`/pause` · `/resume` · `/skip` · `/stop`\n"
+            "`/queue` — view the queue\n"
+            "`/nowplaying` — current track info\n"
+            "`/volume [0-200]` — get or set volume\n"
+            "`/shuffle` — randomise the queue\n"
+            "`/loop [off|track|queue]` — set loop mode"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="✨ Other",
+        value="`/inspire` — motivational quote\n`/help` — this message",
+        inline=False,
+    )
+    embed.set_footer(text="All slash commands also available with the ! prefix.")
+    await interaction.response.send_message(embed=embed)
+
+
+# ┌─────────────────────────────────────────────────────────────────────────────┐
+# │  Entry point                                                                │
+# └─────────────────────────────────────────────────────────────────────────────┘
+
+load_dotenv()
+TOKEN = os.getenv("TOKEN")
+if not TOKEN:
+    raise RuntimeError("TOKEN not set — add it to your .env file.")
+
+
+async def _main() -> None:
+    """
+    Run the bot with automatic gateway reconnection and exponential backoff.
+
+    bot.run() exits on any clean WebSocket close (exit code 0). This loop
+    catches that, waits, and reconnects — keeping the process alive indefinitely.
+    """
+    backoff = 5   # seconds; doubles on each failure, capped at 60
+
+    while True:
+        try:
+            async with bot:
+                await bot.start(TOKEN)
+        except discord.ConnectionClosed as exc:
+            print(f"[Gateway] Connection closed (code {exc.code}) — reconnecting in {backoff}s…")
+        except discord.GatewayNotFound:
+            print(f"[Gateway] Gateway not found — reconnecting in {backoff}s…")
+        except discord.HTTPException as exc:
+            print(f"[Gateway] HTTP error {exc.status} — reconnecting in {backoff}s…")
+        except KeyboardInterrupt:
+            print("[Gateway] Keyboard interrupt — shutting down.")
+            break
+        except Exception as exc:
+            print(f"[Gateway] Unexpected error: {exc} — reconnecting in {backoff}s…")
+
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 60)
+
+
+asyncio.run(_main())
