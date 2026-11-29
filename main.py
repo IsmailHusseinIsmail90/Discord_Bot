@@ -1652,9 +1652,12 @@ async def slash_help(interaction: discord.Interaction) -> None:
 # └─────────────────────────────────────────────────────────────────────────────┘
 
 load_dotenv()
+if not os.getenv("TOKEN"):
+    load_dotenv(os.path.join(BASE_DIR, "token.env"))
+
 TOKEN = os.getenv("TOKEN")
 if not TOKEN:
-    raise RuntimeError("TOKEN not set — add it to your .env file.")
+    raise RuntimeError("TOKEN not set — add it to your .env or token.env file.")
 
 
 async def _main() -> None:
