@@ -33,12 +33,15 @@ from __future__ import annotations
 import asyncio
 import collections
 import datetime
+import json
 import os
 import random
 import re
 import subprocess
 import sys
+import threading
 from enum import Enum
+from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 import discord
@@ -67,10 +70,22 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 CAIRO_TZ      = ZoneInfo("Africa/Cairo")
 BASE_DIR      = os.path.dirname(os.path.abspath(__file__))
 ADHAN_FILE    = os.path.join(BASE_DIR, "الأذان المكي.mp3")
+HAYAT_FILE    = os.path.join(BASE_DIR, "hayat.mp3")
+SOUNDS_DIR    = os.path.join(BASE_DIR, "sounds")
 COOKIES_FILE  = os.path.join(BASE_DIR, "cookies.txt")
+SETTINGS_FILE = os.path.join(BASE_DIR, "guild_settings.json")
 
-ADHAN_TIMEOUT = 600   # seconds before adhan playback wait is force-aborted
-IDLE_TIMEOUT  = 300   # seconds of empty-channel silence before auto-disconnect
+AUDIO_EXTENSIONS    = (".mp3", ".wav", ".ogg", ".m4a", ".opus")
+MAX_PLAYLIST_TRACKS = 30
+
+ADHAN_TIMEOUT      = 600       # seconds before adhan playback wait is force-aborted
+IDLE_TIMEOUT       = 300       # seconds of empty-channel silence before auto-disconnect
+HAYAT_TIMEOUT      = 120       # seconds before hayat playback wait is force-aborted
+HAYAT_MIN_DELAY    = 2.0       # seconds to wait after joining before playing hayat.mp3
+HAYAT_MAX_DELAY    = 4.0
+HAYAT_MIN_INTERVAL = 20 * 60   # minimum seconds between automatic hayat drop-ins
+HAYAT_MAX_INTERVAL = 2 * 3600  # maximum seconds to wait while voice is occupied
+HAYAT_MAX_PER_DAY  = 16        # maximum automatic drop-ins per Cairo day per guild
 
 PRAYER_NAMES  = ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")
 PRAYER_ARABIC = {
@@ -83,7 +98,39 @@ PRAYER_ARABIC = {
 
 # Name of the Discord role to ping at prayer time.
 # Create this role on your server; members subscribe to receive adhan pings.
-PRAYER_ROLE_NAME = "Prayer"
+PRAYER_ROLE_NAME  = "Prayer"
+DEFAULT_ADHAN_GOV = "Cairo"
+
+# All 27 Egyptian governorates: key -> (English name, Arabic name, lat, lon)
+EGYPT_GOVERNORATES: dict[str, tuple[str, str, float, float]] = {
+    "Cairo":          ("Cairo",          "القاهرة",       30.0444, 31.2357),
+    "Giza":           ("Giza",           "الجيزة",        30.0131, 31.2089),
+    "Alexandria":     ("Alexandria",     "الإسكندرية",    31.2001, 29.9187),
+    "Qalyubia":       ("Qalyubia",       "القليوبية",     30.4591, 31.1786),
+    "Dakahlia":       ("Dakahlia",       "الدقهلية",      31.0409, 31.3785),
+    "Sharqia":        ("Sharqia",        "الشرقية",       30.5877, 31.5020),
+    "Gharbia":        ("Gharbia",        "الغربية",       30.7865, 31.0004),
+    "Monufia":        ("Monufia",        "المنوفية",      30.5503, 31.0106),
+    "Beheira":        ("Beheira",        "البحيرة",       31.0341, 30.4682),
+    "Kafr El Sheikh": ("Kafr El Sheikh", "كفر الشيخ",     31.1107, 30.9388),
+    "Damietta":       ("Damietta",       "دمياط",         31.4175, 31.8144),
+    "Port Said":      ("Port Said",      "بورسعيد",       31.2653, 32.3019),
+    "Ismailia":       ("Ismailia",       "الإسماعيلية",   30.5965, 32.2715),
+    "Suez":           ("Suez",           "السويس",        29.9668, 32.5498),
+    "Fayoum":         ("Fayoum",         "الفيوم",        29.3084, 30.8428),
+    "Beni Suef":      ("Beni Suef",      "بني سويف",      29.0661, 31.0994),
+    "Minya":          ("Minya",          "المنيا",        28.0871, 30.7618),
+    "Asyut":          ("Asyut",          "أسيوط",         27.1783, 31.1859),
+    "Sohag":          ("Sohag",          "سوهاج",         26.5591, 31.6957),
+    "Qena":           ("Qena",           "قنا",           26.1551, 32.7160),
+    "Luxor":          ("Luxor",          "الأقصر",        25.6872, 32.6396),
+    "Aswan":          ("Aswan",          "أسوان",         24.0889, 32.8998),
+    "Red Sea":        ("Red Sea",        "البحر الأحمر",  27.2579, 33.8116),
+    "New Valley":     ("New Valley",     "الوادي الجديد", 25.4390, 30.5586),
+    "Matrouh":        ("Matrouh",        "مطروح",         31.3543, 27.2373),
+    "North Sinai":    ("North Sinai",    "شمال سيناء",    31.1316, 33.7984),
+    "South Sinai":    ("South Sinai",    "جنوب سيناء",    28.2417, 33.6222),
+}
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -103,21 +150,72 @@ class LoopMode(Enum):
 class GuildState:
     """All mutable playback state for one Discord guild."""
 
-    def __init__(self) -> None:
-        self.lock:        asyncio.Lock             = asyncio.Lock()
-        self.queue:       collections.deque[dict]  = collections.deque()
-        self.now_playing: dict | None              = None   # {"url": ..., "title": ...}
-        self.volume:      float                    = 1.0    # 0.0 – 2.0
-        self.loop_mode:   LoopMode                 = LoopMode.OFF
-        self.idle_since:  datetime.datetime | None = None
+    def __init__(
+        self,
+        adhan_gov:        str        = DEFAULT_ADHAN_GOV,
+        adhan_channel_id: int | None = None,
+        hayat_enabled:    bool       = True,
+    ) -> None:
+        self.lock:             asyncio.Lock             = asyncio.Lock()
+        self.queue:            collections.deque[dict]  = collections.deque()
+        self.now_playing:      dict | None              = None   # {"url": ..., "title": ...}
+        self.volume:           float                    = 1.0    # 0.0 – 2.0
+        self.loop_mode:        LoopMode                 = LoopMode.OFF
+        self.idle_since:       datetime.datetime | None = None
+        self.track_gen:        int                      = 0      # invalidated on stop/interrupt
+        self.player_message:   discord.Message | None   = None
+        self.player_view:      discord.ui.View | None   = None
+        self.adhan_gov:        str                      = adhan_gov
+        self.adhan_channel_id: int | None               = adhan_channel_id
+        self.last_adhan_key:   str                      = ""     # "<DD-MM-YYYY>:<prayer>"
+        self.adhan_playing:    bool                     = False
+        self.hayat_playing:    bool                     = False
+        self.hayat_enabled:    bool                     = hayat_enabled
+        self.hayat_date:       str                      = ""     # "DD-MM-YYYY" (Cairo)
+        self.hayat_count:      int                      = 0
+        self.next_hayat_at:    datetime.datetime | None = None   # Cairo-tz timestamp
 
 
+def _load_guild_settings() -> dict[str, dict]:
+    """Load persisted per-guild settings from SETTINGS_FILE."""
+    if not os.path.isfile(SETTINGS_FILE):
+        return {}
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[Settings] Could not load {SETTINGS_FILE}: {exc}")
+        return {}
+
+
+def _save_guild_settings() -> None:
+    """Persist per-guild settings to SETTINGS_FILE."""
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(_persisted_settings, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"[Settings] Could not save {SETTINGS_FILE}: {exc}")
+
+
+_persisted_settings: dict[str, dict] = _load_guild_settings()
 _state: dict[int, GuildState] = {}
 
 def _gs(guild_id: int) -> GuildState:
     """Return (or lazily create) the GuildState for the given guild ID."""
     if guild_id not in _state:
-        _state[guild_id] = GuildState()
+        saved = _persisted_settings.get(str(guild_id), {})
+        gov = saved.get("adhan_gov", DEFAULT_ADHAN_GOV)
+        if gov not in EGYPT_GOVERNORATES:
+            gov = DEFAULT_ADHAN_GOV
+        raw_ch = saved.get("adhan_channel_id")
+        adhan_channel_id = raw_ch if isinstance(raw_ch, int) else None
+        hayat_enabled = bool(saved.get("hayat_enabled", True))
+        _state[guild_id] = GuildState(
+            adhan_gov=gov,
+            adhan_channel_id=adhan_channel_id,
+            hayat_enabled=hayat_enabled,
+        )
     return _state[guild_id]
 
 
@@ -125,7 +223,7 @@ def _gs(guild_id: int) -> GuildState:
 # │  Caches                                                                     │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-_prayer_cache: dict = {}   # {"date": "DD-MM-YYYY", "times": {name: "HH:MM"}}
+_prayer_cache: dict[str, dict] = {}   # gov -> {"date": "DD-MM-YYYY", "times": {name: "HH:MM"}}
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -137,13 +235,185 @@ def _cookies_ok() -> bool:
     return os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0
 
 
+def _cairo_today() -> str:
+    """Current date in Cairo as 'DD-MM-YYYY'."""
+    return datetime.datetime.now(tz=CAIRO_TZ).strftime("%d-%m-%Y")
+
+
 def _cairo_hhmm() -> str:
     """Current time in Cairo as 'HH:MM' (matches AlAdhan API format)."""
     return datetime.datetime.now(tz=CAIRO_TZ).strftime("%H:%M")
 
 
+def _occupied_voice_channels(guild: discord.Guild) -> list[discord.VoiceChannel]:
+    """Return voice channels in the guild that currently have at least one human."""
+    return [ch for ch in guild.voice_channels if any(not m.bot for m in ch.members)]
+
+
+def _guild_text_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    """Return the guild's configured Adhan text channel, preferred channel, or any writable one."""
+    st = _gs(guild.id)
+    if st.adhan_channel_id:
+        custom = guild.get_channel(st.adhan_channel_id)
+        if isinstance(custom, discord.TextChannel) and custom.permissions_for(guild.me).send_messages:
+            return custom
+    return (
+        discord.utils.get(guild.text_channels, name="🖐general")
+        or discord.utils.get(guild.text_channels, name="عام")
+        or next(
+            (ch for ch in guild.text_channels
+             if ch.permissions_for(guild.me).send_messages),
+            None,
+        )
+    )
+
+
 def _is_url(text: str) -> bool:
     return bool(re.match(r"https?://", text.strip()))
+
+
+def _is_playlist_url(text: str) -> bool:
+    """Return True if `text` is a playlist URL (not a single-video watch link)."""
+    if not _is_url(text):
+        return False
+    parsed = urlparse(text.strip())
+    qs = parse_qs(parsed.query)
+    return "list" in qs and ("/playlist" in parsed.path.lower() or "v" not in qs)
+
+
+def _hayat_sound_files() -> list[str]:
+    """Return all available sound files (hayat.mp3 plus any audio in sounds/)."""
+    files: list[str] = []
+    if os.path.isfile(HAYAT_FILE):
+        files.append(HAYAT_FILE)
+    if os.path.isdir(SOUNDS_DIR):
+        for name in sorted(os.listdir(SOUNDS_DIR)):
+            if name.lower().endswith(AUDIO_EXTENSIONS):
+                full = os.path.join(SOUNDS_DIR, name)
+                if os.path.isfile(full):
+                    files.append(full)
+    return files
+
+
+def _sfx_entries() -> list[tuple[str, str]]:
+    """Return [(filename, full_path)] for all sounds (hayat.mp3 + sounds/)."""
+    seen: set[str] = set()
+    entries: list[tuple[str, str]] = []
+    for path in _hayat_sound_files():
+        name = os.path.basename(path)
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            entries.append((name, path))
+    return entries
+
+
+def _resolve_sfx(query: str) -> tuple[str, str] | None:
+    """Resolve a sound name by exact filename, stem, or substring match."""
+    q = query.strip().casefold()
+    if not q:
+        return None
+    entries = _sfx_entries()
+    for name, path in entries:
+        stem = os.path.splitext(name)[0].casefold()
+        if q in (name.casefold(), stem):
+            return name, path
+    for name, path in entries:
+        if q in name.casefold():
+            return name, path
+    return None
+
+
+def _clean_song_title(title: str) -> str:
+    """Strip common YouTube noise tags from a track title for lyrics lookup."""
+    cleaned = re.sub(
+        r"[\(\[][^)\]]*(official|lyrics?|audio|video|remaster|hd|4k|mv|visualizer|live|feat\.?|ft\.?)[^)\]]*[\)\]]",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s*\|.*$", "", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip() or title.strip()
+
+
+def _fetch_lyrics(query: str) -> tuple[str | None, str | None, str | None]:
+    """Query lrclib.net for lyrics; returns (track, artist, lyrics) or (None, None, None)."""
+    resp = requests.get(
+        "https://lrclib.net/api/search",
+        params={"q": _clean_song_title(query)},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    results = resp.json()
+    if not isinstance(results, list):
+        return None, None, None
+
+    for item in results:
+        plain = (item.get("plainLyrics") or "").strip()
+        if not plain and item.get("syncedLyrics"):
+            plain = re.sub(r"\[\d{1,2}:\d{2}(?:\.\d+)?\]\s*", "", item["syncedLyrics"]).strip()
+        if plain:
+            return item.get("trackName") or query, item.get("artistName") or "", plain
+    return None, None, None
+
+
+def _get_favorites(guild_id: int) -> dict[str, dict]:
+    """Return {lowercase_key: {'name': ..., 'url': ..., 'title': ...}} for a guild."""
+    saved = _persisted_settings.setdefault(str(guild_id), {})
+    favs = saved.setdefault("favorites", {})
+    return favs if isinstance(favs, dict) else {}
+
+
+def _fav_save(guild_id: int, name: str, query: str | None) -> str:
+    """Save a track/playlist or the currently playing song as a named favorite."""
+    clean_name = name.strip()
+    if not clean_name or len(clean_name) > 50:
+        return "❌ Favorite name must be between 1 and 50 characters."
+
+    st = _gs(guild_id)
+    if query and query.strip():
+        url = query.strip()
+        title = url
+    elif st.now_playing:
+        url = st.now_playing["url"]
+        title = st.now_playing["title"]
+    else:
+        return "❌ Nothing is playing — pass a URL or search query: `!fav save <name> <url/search>`."
+
+    favs = _get_favorites(guild_id)
+    favs[clean_name.casefold()] = {"name": clean_name, "url": url, "title": title}
+    _persisted_settings[str(guild_id)]["favorites"] = favs
+    _save_guild_settings()
+    return f"⭐ Saved favorite **{clean_name}**: `{title}`"
+
+
+def _fav_delete(guild_id: int, name: str) -> str:
+    """Delete a saved favorite by name."""
+    favs = _get_favorites(guild_id)
+    key = name.strip().casefold()
+    if key not in favs:
+        return f"❌ Favorite `{name}` not found."
+    removed = favs.pop(key)
+    _save_guild_settings()
+    return f"🗑 Deleted favorite **{removed['name']}**."
+
+
+def _fav_list_embed(guild_id: int) -> discord.Embed:
+    """Build an Embed showing all saved favorites for a guild."""
+    favs = _get_favorites(guild_id)
+    embed = discord.Embed(title="⭐ Saved Favorites", colour=discord.Colour.gold())
+    if not favs:
+        embed.description = "No favorites saved yet.\nUse `/fav save <name>` while playing a song, or pass a URL/playlist."
+        return embed
+    lines = [
+        f"• **{entry['name']}** — {entry['title']}"
+        for entry in sorted(favs.values(), key=lambda e: e["name"].casefold())
+    ]
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3900] + "\n…"
+    embed.description = text
+    return embed
 
 
 def _make_query(text: str) -> str:
@@ -157,31 +427,55 @@ def _get_quote() -> str:
     return f"\"{data[0]['q']}\" — {data[0]['a']}"
 
 
-def _prayer_times_today() -> dict[str, str]:
+def _resolve_governorate(query: str) -> str | None:
+    """Match an English or Arabic governorate name/key case-insensitively."""
+    q = query.strip().casefold()
+    if not q:
+        return None
+    for key, (name_en, name_ar, _, _) in EGYPT_GOVERNORATES.items():
+        if q in (key.casefold(), name_en.casefold(), name_ar.casefold()):
+            return key
+    # Fallback substring match if unambiguous or first match
+    for key, (name_en, name_ar, _, _) in EGYPT_GOVERNORATES.items():
+        if q in name_en.casefold() or q in name_ar.casefold():
+            return key
+    return None
+
+
+def _prayer_times_today(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str]:
     """
-    Return {prayer_name: 'HH:MM'} for Cairo using the AlAdhan REST API.
-    Result is cached for the calendar day so the API is called at most once/day.
-    Falls back to the previous day's times on network error.
+    Return {prayer_name: 'HH:MM'} for an Egyptian governorate using the AlAdhan REST API.
+    Result is cached per governorate per Cairo calendar day.
+    Falls back to the previous cached times on network error.
     """
-    today = datetime.datetime.now(tz=CAIRO_TZ).strftime("%d-%m-%Y")
-    if _prayer_cache.get("date") == today:
-        return _prayer_cache["times"]
+    gov   = governorate if governorate in EGYPT_GOVERNORATES else DEFAULT_ADHAN_GOV
+    today = _cairo_today()
+    entry = _prayer_cache.get(gov)
+    if entry and entry.get("date") == today:
+        return entry["times"]
+
+    _, _, lat, lon = EGYPT_GOVERNORATES[gov]
     try:
         resp = requests.get(
-            "https://api.aladhan.com/v1/timingsByCity",
-            params={"city": "Cairo", "country": "EG", "method": "5"},
+            "https://api.aladhan.com/v1/timings",
+            params={
+                "latitude":       lat,
+                "longitude":      lon,
+                "method":         "5",
+                "timezonestring": "Africa/Cairo",
+            },
             timeout=10,
         )
         resp.raise_for_status()
         raw   = resp.json()["data"]["timings"]
         # Strip optional trailing timezone label e.g. "05:30 (EET)" → "05:30"
         times = {p: raw[p].split()[0] for p in PRAYER_NAMES}
-        _prayer_cache.update({"date": today, "times": times})
-        print(f"[Adhan] Prayer times for {today}: {times}")
+        _prayer_cache[gov] = {"date": today, "times": times}
+        print(f"[Adhan] Prayer times for {gov} ({today}): {times}")
         return times
     except Exception as exc:
-        print(f"[Adhan] Could not fetch prayer times: {exc}")
-        return _prayer_cache.get("times", {})
+        print(f"[Adhan] Could not fetch prayer times for {gov}: {exc}")
+        return entry.get("times", {}) if entry else {}
 
 
 def _prayer_mention(guild: discord.Guild) -> str:
@@ -305,11 +599,13 @@ class YTDLPSource(discord.PCMAudio):
             resolved  = _make_query(query)
             ytdlp_cmd = [
                 sys.executable, "-m", "yt_dlp",
+                "--no-simulate",
+                "--quiet",
+                "--no-warnings",
                 "--format",      "bestaudio/best",
                 "--no-playlist",
-                "--no-warnings",
-                "--print",       "%(title)s",   # first stdout line → title
-                "-o",            "-",            # remaining bytes → audio
+                "--print",       "%(title)s",   # written to stderr when -o - is used
+                "-o",            "-",            # raw audio bytes → stdout
                 *_cookies_args(),
                 resolved,
             ]
@@ -317,21 +613,28 @@ class YTDLPSource(discord.PCMAudio):
             ytdlp = subprocess.Popen(
                 ytdlp_cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
 
-            # Read the title line byte-by-byte (minimal buffering).
-            title_bytes = b""
-            while True:
-                ch = ytdlp.stdout.read(1)
-                if not ch or ch == b"\n":
-                    break
-                title_bytes += ch
-            title = title_bytes.decode("utf-8", errors="replace").strip() or query
+            # With `-o -`, yt-dlp writes --print output to stderr so stdout stays pure media bytes.
+            first_line = ytdlp.stderr.readline().decode("utf-8", errors="replace").strip()
+            if not first_line or first_line.startswith("ERROR:"):
+                rest = ytdlp.stderr.read().decode("utf-8", errors="replace").strip()
+                err_msg = "\n".join(p for p in (first_line, rest) if p) or "yt-dlp failed to resolve audio."
+                try:
+                    ytdlp.kill()
+                    ytdlp.wait(timeout=3)
+                except Exception:
+                    pass
+                raise RuntimeError(err_msg)
+
+            title = first_line or query
+            # Drain any trailing stderr output so the pipe buffer cannot block yt-dlp.
+            threading.Thread(target=ytdlp.stderr.read, daemon=True).start()
 
             ffmpeg = subprocess.Popen(
                 _ffmpeg_cmd(volume),
-                stdin=ytdlp.stdout,    # audio bytes start immediately after the title line
+                stdin=ytdlp.stdout,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
@@ -351,6 +654,48 @@ class YTDLPSource(discord.PCMAudio):
             except Exception:
                 pass
         super().cleanup()
+
+
+async def _extract_playlist(url: str, limit: int = MAX_PLAYLIST_TRACKS) -> tuple[str, list[dict]]:
+    """
+    Resolve up to `limit` playable entries from a YouTube playlist URL without
+    downloading media bytes. Returns (playlist_title, [{"url": ..., "title": ...}]).
+    """
+    loop = asyncio.get_running_loop()
+
+    def _run() -> tuple[str, list[dict]]:
+        cmd = [
+            sys.executable, "-m", "yt_dlp",
+            "--flat-playlist",
+            "--playlist-end", str(limit),
+            "--dump-single-json",
+            "--no-warnings",
+            *_cookies_args(),
+            url,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if res.returncode != 0 or not res.stdout.strip():
+            raise RuntimeError((res.stderr or "Failed to load playlist.").strip())
+
+        data = json.loads(res.stdout)
+        pl_title = data.get("title") or "Playlist"
+        items: list[dict] = []
+        for entry in data.get("entries") or []:
+            if not entry:
+                continue
+            title = entry.get("title") or "Unknown track"
+            if title in ("[Private video]", "[Deleted video]"):
+                continue
+            vid_url = entry.get("url") or entry.get("webpage_url")
+            if not vid_url and entry.get("id"):
+                vid_url = f"https://www.youtube.com/watch?v={entry['id']}"
+            if vid_url and not vid_url.startswith("http"):
+                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
+            if vid_url:
+                items.append({"url": vid_url, "title": title})
+        return pl_title, items
+
+    return await loop.run_in_executor(None, _run)
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -380,18 +725,174 @@ def _stop_vc(vc: discord.VoiceClient) -> None:
         vc.stop()
 
 
+class PlayerControlsView(discord.ui.View):
+    """Interactive playback control buttons attached to the Now Playing message."""
+
+    def __init__(self, guild_id: int) -> None:
+        super().__init__(timeout=3600)
+        self.guild_id = guild_id
+        self.sync_buttons()
+
+    def sync_buttons(self, *, disabled: bool = False) -> None:
+        st    = _gs(self.guild_id)
+        guild = bot.get_guild(self.guild_id)
+        vc    = guild.voice_client if guild else None
+        paused = bool(vc and vc.is_paused())
+
+        self.pause_resume_btn.label = "▶ Resume" if paused else "⏸ Pause"
+        loop_labels = {
+            LoopMode.OFF:   "🔁 Loop: Off",
+            LoopMode.TRACK: "🔂 Loop: Track",
+            LoopMode.QUEUE: "🔁 Loop: Queue",
+        }
+        self.loop_btn.label = loop_labels[st.loop_mode]
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = disabled
+
+    async def _require_voice(self, interaction: discord.Interaction) -> discord.VoiceClient | None:
+        if not interaction.guild:
+            return None
+        vc = interaction.guild.voice_client
+        user_voice = getattr(interaction.user, "voice", None)
+        if not vc or not vc.is_connected() or not user_voice or user_voice.channel != vc.channel:
+            await interaction.response.send_message(
+                "Join my voice channel to use the player controls.", ephemeral=True
+            )
+            return None
+        return vc
+
+    async def on_timeout(self) -> None:
+        st = _gs(self.guild_id)
+        if st.player_view is self and st.player_message is not None:
+            self.sync_buttons(disabled=True)
+            try:
+                await st.player_message.edit(view=self)
+            except Exception:
+                pass
+            st.player_message = None
+            st.player_view = None
+
+    @discord.ui.button(label="⏸ Pause", style=discord.ButtonStyle.secondary, row=0)
+    async def pause_resume_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._require_voice(interaction)
+        if not vc:
+            return
+        if vc.is_playing():
+            vc.pause()
+        elif vc.is_paused():
+            vc.resume()
+        else:
+            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            return
+        self.sync_buttons()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="⏭ Skip", style=discord.ButtonStyle.primary, row=0)
+    async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._require_voice(interaction)
+        if not vc:
+            return
+        st = _gs(self.guild_id)
+        if vc.is_playing() or vc.is_paused():
+            title = st.now_playing["title"] if st.now_playing else "current track"
+            _stop_vc(vc)
+            await interaction.response.send_message(f"⏭ Skipped **{title}**.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
+
+    @discord.ui.button(label="⏹ Stop", style=discord.ButtonStyle.danger, row=0)
+    async def stop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._require_voice(interaction)
+        if not vc:
+            return
+        _stop_vc(vc)
+        await vc.disconnect()
+        _reset_guild(self.guild_id)
+        self.sync_buttons(disabled=True)
+        self.stop()
+        await interaction.response.edit_message(content="⏹ Stopped and disconnected.", view=self)
+
+    @discord.ui.button(label="🔁 Loop: Off", style=discord.ButtonStyle.secondary, row=0)
+    async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._require_voice(interaction)
+        if not vc:
+            return
+        st = _gs(self.guild_id)
+        order = [LoopMode.OFF, LoopMode.TRACK, LoopMode.QUEUE]
+        st.loop_mode = order[(order.index(st.loop_mode) + 1) % len(order)]
+        self.sync_buttons()
+        await interaction.response.edit_message(view=self)
+
+    @discord.ui.button(label="🔀 Shuffle", style=discord.ButtonStyle.secondary, row=0)
+    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = await self._require_voice(interaction)
+        if not vc:
+            return
+        st = _gs(self.guild_id)
+        if len(st.queue) < 2:
+            await interaction.response.send_message("Need at least 2 tracks in the queue to shuffle.", ephemeral=True)
+            return
+        lst = list(st.queue)
+        random.shuffle(lst)
+        st.queue = collections.deque(lst)
+        await interaction.response.send_message(f"🔀 Shuffled **{len(st.queue)}** tracks.", ephemeral=True)
+
+
+async def _disable_player_controls(st: GuildState) -> None:
+    """Disable buttons on any existing Now Playing message for this guild."""
+    msg, view = st.player_message, st.player_view
+    st.player_message = None
+    st.player_view    = None
+    if isinstance(view, PlayerControlsView):
+        view.sync_buttons(disabled=True)
+        view.stop()
+    if msg is not None:
+        try:
+            await msg.edit(view=view)
+        except Exception:
+            pass
+
+
 def _reset_guild(guild_id: int) -> None:
     """Clear all playback state for a guild (called on disconnect / manual kick)."""
     st = _gs(guild_id)
+    st.track_gen  += 1
     st.queue.clear()
     st.now_playing = None
     st.loop_mode   = LoopMode.OFF
     st.idle_since  = None
+    if st.player_message is not None or st.player_view is not None:
+        try:
+            asyncio.get_running_loop().create_task(_disable_player_controls(st))
+        except RuntimeError:
+            st.player_message = None
+            st.player_view    = None
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
 # │  Queue logic                                                                │
 # └─────────────────────────────────────────────────────────────────────────────┘
+
+def _begin_playback(
+    guild:  discord.Guild,
+    vc:     discord.VoiceClient,
+    source: YTDLPSource,
+) -> None:
+    """Start `source` on `vc` and wire `_after` -> `_next_track`. Caller holds st.lock."""
+    st = _gs(guild.id)
+    st.now_playing = {"url": source.url, "title": source.title}
+    st.idle_since  = None
+    st.track_gen  += 1
+    gen            = st.track_gen
+
+    def _after(err, _guild: discord.Guild = guild, _gen: int = gen) -> None:
+        if err:
+            print(f"[Player:{_guild.id}] {err}")
+        asyncio.run_coroutine_threadsafe(_next_track(_guild, _gen), bot.loop)
+
+    vc.play(source, after=_after)
+
 
 async def _advance_queue(guild: discord.Guild) -> None:
     """
@@ -404,6 +905,7 @@ async def _advance_queue(guild: discord.Guild) -> None:
 
     if vc is None or not vc.is_connected():
         st.now_playing = None
+        await _disable_player_controls(st)
         return
 
     # Apply loop mode before consuming the queue
@@ -420,23 +922,28 @@ async def _advance_queue(guild: discord.Guild) -> None:
             print(f"[Queue:{guild.id}] Skipping '{item.get('title', item['url'])}': {exc}")
             continue
 
-        st.now_playing = {"url": item["url"], "title": source.title}
-
-        def _after(err, _guild: discord.Guild = guild) -> None:
-            if err:
-                print(f"[Player:{_guild.id}] {err}")
-            asyncio.run_coroutine_threadsafe(_next_track(_guild), bot.loop)
-
-        vc.play(source, after=_after)
+        _begin_playback(guild, vc, source)
+        if st.player_message is not None and isinstance(st.player_view, PlayerControlsView):
+            st.player_view.sync_buttons()
+            try:
+                await st.player_message.edit(
+                    content=f"▶ Now playing: **{source.title}**",
+                    view=st.player_view,
+                )
+            except Exception:
+                pass
         return
 
     st.now_playing = None
+    await _disable_player_controls(st)
 
 
-async def _next_track(guild: discord.Guild) -> None:
+async def _next_track(guild: discord.Guild, gen: int) -> None:
     """Acquire the guild lock and advance the queue. Called from the after= thread."""
     st = _gs(guild.id)
     async with st.lock:
+        if gen != st.track_gen:
+            return
         await _advance_queue(guild)
 
 
@@ -447,15 +954,27 @@ async def _next_track(guild: discord.Guild) -> None:
 @bot.event
 async def on_ready() -> None:
     print(f"Logged in as {bot.user}")
+    try:
+        import davey  # type: ignore
+        print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
+    except ImportError:
+        print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
     if _cookies_ok():
         print("[yt-dlp] cookies.txt found — authenticated mode active.")
     else:
         print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
         print("         Place 'cookies.txt' next to main.py and restart.")
 
+    hayat_files = _hayat_sound_files()
+    if hayat_files:
+        print(f"[Hayat] {len(hayat_files)} sound file(s) found — random drop-ins active.")
+    else:
+        print("[Hayat] WARNING: no hayat.mp3 or sounds/ files found — drop-ins paused until added.")
+
     try:
         synced = await bot.tree.sync()
-        print(f"[Slash] Synced {len(synced)} application command(s).")
+        names = ", ".join(c.name for c in synced)
+        print(f"[Slash] Synced {len(synced)} application command(s): {names}")
     except Exception as exc:
         print(f"[Slash] Sync failed: {exc}")
 
@@ -467,6 +986,8 @@ async def on_ready() -> None:
         check_prayer_times.start()
     if not check_idle.is_running():
         check_idle.start()
+    if not check_hayat.is_running():
+        check_hayat.start()
 
 
 @bot.event
@@ -556,67 +1077,100 @@ async def _before_idle() -> None:
     await bot.wait_until_ready()
 
 
-@tasks.loop(minutes=1)
-async def check_prayer_times() -> None:
+async def _resume_interrupted(
+    guild:        discord.Guild,
+    interrupted:  dict | None,
+    orig_channel: discord.VoiceChannel | None,
+    text_ch:      discord.TextChannel | None,
+    reason:       str,
+) -> None:
     """
-    Fire at each of the five daily prayer times for Cairo.
-
-    For each guild:
-      1. Ping the "Prayer" role (or @everyone as fallback) in #general.
-      2. Play الأذان المكي.mp3 in every occupied voice channel simultaneously.
-      3. After the adhan, post a resume hint if music was interrupted.
+    Auto-resume an interrupted track/queue after Adhan or Hayat finishes.
+    Falls back to posting a !play hint if voice is empty or resume fails.
     """
-    time_now = _cairo_hhmm()
-    times    = _prayer_times_today()
-
-    prayer = next((n for n, t in times.items() if t == time_now), None)
-    if prayer is None:
+    if not interrupted:
         return
 
-    arabic = PRAYER_ARABIC[prayer]
-    print(f"[Adhan] {arabic} ({time_now})")
+    st = _gs(guild.id)
+    vc: discord.VoiceClient | None = guild.voice_client
 
-    adhan_exists = os.path.exists(ADHAN_FILE)
-    if not adhan_exists:
-        print(f"[Adhan] Sound file missing: '{ADHAN_FILE}'")
-
-    for guild in bot.guilds:
-
-        # ── Text announcement ─────────────────────────────────────────────────
-        text_ch = (
-            discord.utils.get(guild.text_channels, name="🖐general")
-            or discord.utils.get(guild.text_channels, name="عام")
-            or next(
-                (ch for ch in guild.text_channels
-                 if ch.permissions_for(guild.me).send_messages),
-                None,
-            )
-        )
-        if text_ch:
-            mention = _prayer_mention(guild)
+    if vc and vc.is_connected():
+        target = orig_channel or vc.channel
+        if target and any(not m.bot for m in target.members):
             try:
-                await text_ch.send(
-                    f"{mention}\n"
-                    f"🕌 حان وقت {arabic} — {time_now}\n"
-                    f"اللهم اجعلنا من المحافظين على الصلاة 🤲"
-                )
-            except discord.Forbidden:
-                print(f"[Adhan] No send permission in #{text_ch.name} ({guild.name})")
+                if vc.channel.id != target.id:
+                    await vc.move_to(target)
+                async with st.lock:
+                    st.queue.appendleft(interrupted)
+                    st.now_playing = None
+                    await _advance_queue(guild)
+                if st.now_playing:
+                    if text_ch:
+                        try:
+                            await text_ch.send(
+                                f"▶ Resumed after {reason}: **{st.now_playing['title']}**"
+                            )
+                        except Exception:
+                            pass
+                    return
             except Exception as exc:
-                print(f"[Adhan] Text error in {guild.name}: {exc}")
+                print(f"[Resume:{guild.id}] Auto-resume failed: {exc}")
 
-        # ── Voice: play adhan in every occupied channel simultaneously ─────────
-        if not adhan_exists:
-            continue
+    await _disable_player_controls(st)
+    if text_ch:
+        q_hint = f" ({len(st.queue)} more in queue)" if st.queue else ""
+        try:
+            await text_ch.send(
+                f"⏸ Playback stopped for {reason}{q_hint}.\n"
+                f"Use `!play {interrupted['url']}` to resume **{interrupted['title']}**."
+            )
+        except Exception:
+            pass
 
-        occupied = [
-            ch for ch in guild.voice_channels
-            if any(not m.bot for m in ch.members)
-        ]
-        if not occupied:
-            continue
 
-        existing_vc: discord.VoiceClient | None = guild.voice_client
+async def _run_guild_adhan(
+    guild:        discord.Guild,
+    prayer:       str,
+    time_now:     str,
+    adhan_exists: bool,
+) -> None:
+    """Announce and play Adhan in all occupied voice channels of one guild."""
+    st      = _gs(guild.id)
+    arabic  = PRAYER_ARABIC[prayer]
+    _, gov_ar, _, _ = EGYPT_GOVERNORATES.get(st.adhan_gov, EGYPT_GOVERNORATES[DEFAULT_ADHAN_GOV])
+
+    text_ch = _guild_text_channel(guild)
+    if text_ch:
+        mention = _prayer_mention(guild)
+        try:
+            await text_ch.send(
+                f"{mention}\n"
+                f"🕌 حان وقت {arabic} ({gov_ar}) — {time_now}\n"
+                f"اللهم اجعلنا من المحافظين على الصلاة 🤲"
+            )
+        except discord.Forbidden:
+            print(f"[Adhan] No send permission in #{text_ch.name} ({guild.name})")
+        except Exception as exc:
+            print(f"[Adhan] Text error in {guild.name}: {exc}")
+
+    if not adhan_exists:
+        return
+
+    occupied = _occupied_voice_channels(guild)
+    if not occupied:
+        return
+
+    existing_vc: discord.VoiceClient | None = guild.voice_client
+    interrupted: dict | None = None
+    orig_channel: discord.VoiceChannel | None = None
+    if existing_vc and existing_vc.is_connected() and existing_vc.is_playing() and st.now_playing:
+        interrupted  = dict(st.now_playing)
+        orig_channel = existing_vc.channel
+        st.track_gen  += 1
+        st.now_playing = None
+
+    st.adhan_playing = True
+    try:
         coros = []
 
         for channel in occupied:
@@ -638,19 +1192,41 @@ async def check_prayer_times() -> None:
 
         if coros:
             await asyncio.gather(*coros, return_exceptions=True)
+    finally:
+        st.adhan_playing = False
 
-        # ── Post-adhan resume hint ────────────────────────────────────────────
-        st = _gs(guild.id)
-        if st.now_playing and text_ch:
-            try:
-                q_hint = f" ({len(st.queue)} more in queue)" if st.queue else ""
-                await text_ch.send(
-                    f"⏸ تم إيقاف الموسيقى للأذان{q_hint}.\n"
-                    f"اكتب `!play {st.now_playing['url']}` لاستئناف "
-                    f"**{st.now_playing['title']}**."
-                )
-            except Exception:
-                pass
+    await _resume_interrupted(guild, interrupted, orig_channel, text_ch, "Adhan")
+
+
+@tasks.loop(minutes=1)
+async def check_prayer_times() -> None:
+    """
+    Fire at each of the five daily prayer times for each guild's configured
+    Egyptian governorate.
+    """
+    today        = _cairo_today()
+    time_now     = _cairo_hhmm()
+    adhan_exists = os.path.exists(ADHAN_FILE)
+
+    loop = asyncio.get_running_loop()
+    for guild in bot.guilds:
+        st    = _gs(guild.id)
+        times = await loop.run_in_executor(None, _prayer_times_today, st.adhan_gov)
+
+        prayer = next((n for n, t in times.items() if t == time_now), None)
+        if prayer is None:
+            continue
+
+        key = f"{today}:{prayer}"
+        if st.last_adhan_key == key:
+            continue
+        st.last_adhan_key = key
+
+        print(f"[Adhan] {PRAYER_ARABIC[prayer]} ({st.adhan_gov} @ {time_now}) in {guild.name}")
+        if not adhan_exists:
+            print(f"[Adhan] Sound file missing: '{ADHAN_FILE}'")
+
+        asyncio.create_task(_run_guild_adhan(guild, prayer, time_now, adhan_exists))
 
 
 @check_prayer_times.before_loop
@@ -668,6 +1244,7 @@ async def _adhan_in_channel(
     st = _gs(guild.id)
     async with st.lock:
         try:
+            st.track_gen += 1
             _stop_vc(vc)
             done = asyncio.Event()
 
@@ -689,37 +1266,275 @@ async def _adhan_in_channel(
                 await vc.disconnect()
 
 
+def _pick_busiest_voice_channel(guild: discord.Guild) -> discord.VoiceChannel | None:
+    """Return the occupied voice channel with the most human users (ties broken randomly)."""
+    occupied = _occupied_voice_channels(guild)
+    if not occupied:
+        return None
+    counts = {ch: sum(1 for m in ch.members if not m.bot) for ch in occupied}
+    max_humans = max(counts.values())
+    top = [ch for ch, count in counts.items() if count == max_humans]
+    return random.choice(top)
+
+
+async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False) -> str:
+    """
+    Join the busiest occupied voice channel in `guild`, wait 2-4 seconds,
+    play a random Hayat sound file, and disconnect if we connected for it.
+    Returns a short status message (used by admin test command).
+    """
+    sound_files = _hayat_sound_files()
+    if not sound_files:
+        print(f"[Hayat] No sound files found ('{HAYAT_FILE}' or '{SOUNDS_DIR}')")
+        return "❌ No sound files found (`hayat.mp3` or `sounds/`)."
+    sound_file = random.choice(sound_files)
+    sound_name = os.path.basename(sound_file)
+
+    st = _gs(guild.id)
+    if st.adhan_playing:
+        return "⏭ Skipped — Adhan is currently playing."
+    if st.hayat_playing:
+        return "⏭ Skipped — Hayat playback is already in progress."
+
+    target_channel = _pick_busiest_voice_channel(guild)
+    if target_channel is None:
+        return "❌ No occupied voice channels found."
+
+    perms = target_channel.permissions_for(guild.me)
+    if not perms.connect or not perms.speak:
+        return f"❌ Missing Connect/Speak permission in **{target_channel.name}**."
+
+    st.hayat_playing = True
+    we_connected = False
+    vc: discord.VoiceClient | None = None
+    interrupted: dict | None = None
+    orig_channel: discord.VoiceChannel | None = None
+
+    try:
+        existing_vc: discord.VoiceClient | None = guild.voice_client
+        if existing_vc and existing_vc.is_connected():
+            orig_channel = existing_vc.channel
+            if existing_vc.channel.id != target_channel.id:
+                await existing_vc.move_to(target_channel)
+            vc = existing_vc
+        else:
+            vc = await target_channel.connect()
+            we_connected = True
+
+        await asyncio.sleep(random.uniform(HAYAT_MIN_DELAY, HAYAT_MAX_DELAY))
+
+        if st.adhan_playing:
+            return "⏭ Aborted — Adhan started during the delay."
+        if not vc.is_connected() or not any(not m.bot for m in vc.channel.members):
+            return "⏭ Aborted — everyone left the voice channel."
+
+        async with st.lock:
+            if st.adhan_playing or not vc.is_connected():
+                return "⏭ Aborted — voice state changed before playback."
+
+            if vc.is_playing() or vc.is_paused():
+                if vc.is_playing() and st.now_playing:
+                    interrupted = dict(st.now_playing)
+                else:
+                    await _disable_player_controls(st)
+                st.track_gen  += 1
+                _stop_vc(vc)
+                st.now_playing = None
+
+            done = asyncio.Event()
+            play_error: Exception | None = None
+
+            def _after(err) -> None:
+                nonlocal play_error
+                if err:
+                    play_error = err
+                    print(f"[Hayat] Playback error {guild.name}/{vc.channel.name}: {err}")
+                bot.loop.call_soon_threadsafe(done.set)
+
+            started = asyncio.get_running_loop().time()
+            # Pad short clips with 2s of trailing silence so Discord's voice
+            # client actually delivers the audio before the stream ends.
+            vc.play(
+                discord.FFmpegPCMAudio(
+                    sound_file,
+                    options='-af "apad=pad_dur=2"',
+                ),
+                after=_after,
+            )
+            if not test_mode:
+                st.hayat_count += 1
+            await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
+            elapsed = asyncio.get_running_loop().time() - started
+
+            if play_error:
+                return f"❌ Hayat playback error: {play_error}"
+
+            # Extra grace period to let the voice gateway flush buffered packets.
+            await asyncio.sleep(1.5)
+
+        print(
+            f"[Hayat] Played '{sound_name}' in {guild.name}/{target_channel.name} "
+            f"({elapsed:.2f}s, {st.hayat_count}/{HAYAT_MAX_PER_DAY} today)."
+        )
+        return f"✅ Played `{sound_name}` in **{target_channel.name}** ({elapsed:.2f}s)."
+
+    except asyncio.TimeoutError:
+        print(f"[Hayat] Timed out in {guild.name}/{target_channel.name}")
+        return "⚠️ Hayat playback timed out."
+    except Exception as exc:
+        print(f"[Hayat] {guild.name}/{target_channel.name}: {exc}")
+        return f"❌ Hayat playback failed: {exc}"
+    finally:
+        if we_connected and not st.adhan_playing and vc and vc.is_connected():
+            try:
+                await vc.disconnect()
+            except Exception:
+                pass
+            st.idle_since = None
+        st.hayat_playing = False
+
+        if interrupted:
+            await _resume_interrupted(
+                guild, interrupted, orig_channel, _guild_text_channel(guild), "Hayat"
+            )
+
+
+@tasks.loop(seconds=30)
+async def check_hayat() -> None:
+    """
+    Schedule and trigger random hayat.mp3 voice drop-ins per guild:
+      - Only runs when at least one human is in voice.
+      - Fires at random intervals between 20 minutes and 2 hours while occupied.
+      - Capped at HAYAT_MAX_PER_DAY (16) per Cairo calendar day.
+    """
+    if not _hayat_sound_files():
+        return
+
+    today = _cairo_today()
+    now   = datetime.datetime.now(tz=CAIRO_TZ)
+
+    for guild in bot.guilds:
+        st = _gs(guild.id)
+
+        if st.hayat_date != today:
+            st.hayat_date  = today
+            st.hayat_count = 0
+
+        if not st.hayat_enabled or st.hayat_count >= HAYAT_MAX_PER_DAY:
+            continue
+        if st.adhan_playing or st.hayat_playing:
+            continue
+
+        if not _occupied_voice_channels(guild):
+            # If a scheduled drop-in passed while nobody was in voice, clear it
+            # so a fresh window begins when users next join.
+            if st.next_hayat_at is not None and now >= st.next_hayat_at:
+                st.next_hayat_at = None
+            continue
+
+        if st.next_hayat_at is None:
+            delay = random.uniform(HAYAT_MIN_INTERVAL, HAYAT_MAX_INTERVAL)
+            st.next_hayat_at = now + datetime.timedelta(seconds=delay)
+            print(f"[Hayat] Next drop-in for {guild.name} in {delay / 60:.1f} min.")
+            continue
+
+        if now >= st.next_hayat_at:
+            st.next_hayat_at = None
+            asyncio.create_task(_play_hayat_in_guild(guild, test_mode=False))
+
+
+@check_hayat.before_loop
+async def _before_hayat() -> None:
+    await bot.wait_until_ready()
+
+
 # ┌─────────────────────────────────────────────────────────────────────────────┐
 # │  Shared play logic                                                          │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
+def _format_ytdlp_error(exc: Exception) -> str:
+    err = str(exc)
+    if any(k in err.lower() for k in ("sign in", "bot", "login", "confirm")):
+        return (
+            "❌ YouTube blocked the request (bot detection).\n\n"
+            "**Fix:** place `cookies.txt` next to `main.py` and restart.\n"
+            "Export it with the **Get cookies.txt LOCALLY** extension while\n"
+            "logged into YouTube, then run `!cookies` to confirm."
+        )
+    return f"❌ Could not start playback: {err}"
+
+
 async def _do_play(
-    guild:   discord.Guild,
-    channel: discord.abc.Messageable,
-    vc:      discord.VoiceClient,
-    query:   str,
+    guild:       discord.Guild,
+    channel:     discord.abc.Messageable,
+    vc:          discord.VoiceClient,
+    query:       str,
+    interaction: discord.Interaction | None = None,
 ) -> None:
     """
     Core play/queue logic shared by the prefix !play and slash /play commands.
-    `channel` is any object with a .send() method (text channel or interaction).
+    Supports single tracks, search queries, and YouTube playlists (up to MAX_PLAYLIST_TRACKS).
     """
     st = _gs(guild.id)
 
     async with st.lock:
-        msg = await channel.send("🔍 Fetching audio…")
+        if interaction is not None:
+            msg = await interaction.followup.send("🔍 Fetching audio…", wait=True)
+        else:
+            msg = await channel.send("🔍 Fetching audio…")
+
+        # ── Playlist branch ───────────────────────────────────────────────────
+        if _is_playlist_url(query):
+            try:
+                pl_title, entries = await _extract_playlist(query)
+            except Exception as exc:
+                await msg.edit(content=_format_ytdlp_error(exc))
+                return
+
+            if not entries:
+                await msg.edit(content="❌ No playable tracks found in that playlist.")
+                return
+
+            if vc.is_playing() or vc.is_paused():
+                st.queue.extend(entries)
+                await msg.edit(
+                    content=f"📋 Queued **{len(entries)}** track(s) from **{pl_title}**."
+                )
+                return
+
+            source = None
+            idx = 0
+            while idx < len(entries):
+                try:
+                    source = await YTDLPSource.from_url(entries[idx]["url"], volume=st.volume)
+                    idx += 1
+                    break
+                except Exception as exc:
+                    print(f"[Playlist:{guild.id}] Skipping '{entries[idx]['title']}': {exc}")
+                    idx += 1
+
+            if source is None:
+                await msg.edit(content="❌ Could not play any tracks from that playlist.")
+                return
+
+            remaining = entries[idx:]
+            if remaining:
+                st.queue.extend(remaining)
+
+            await _disable_player_controls(st)
+            _begin_playback(guild, vc, source)
+            view = PlayerControlsView(guild.id)
+            st.player_message = msg
+            st.player_view    = view
+            extra = f"\n📋 Queued **{len(remaining)}** more track(s) from **{pl_title}**." if remaining else ""
+            await msg.edit(content=f"▶ Now playing: **{source.title}**{extra}", view=view)
+            return
+
+        # ── Single track / search branch ──────────────────────────────────────
         try:
             source = await YTDLPSource.from_url(query, volume=st.volume)
         except Exception as exc:
-            err = str(exc)
-            if any(k in err.lower() for k in ("sign in", "bot", "login", "confirm")):
-                await msg.edit(content=(
-                    "❌ YouTube blocked the request (bot detection).\n\n"
-                    "**Fix:** place `cookies.txt` next to `main.py` and restart.\n"
-                    "Export it with the **Get cookies.txt LOCALLY** extension while\n"
-                    "logged into YouTube, then run `!cookies` to confirm."
-                ))
-            else:
-                await msg.edit(content=f"❌ Could not start playback: {err}")
+            await msg.edit(content=_format_ytdlp_error(exc))
             return
 
         if vc.is_playing() or vc.is_paused():
@@ -728,16 +1543,12 @@ async def _do_play(
             await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {source.title}")
             return
 
-        st.now_playing = {"url": source.url, "title": source.title}
-        st.idle_since  = None
-
-        def _after(err, _guild: discord.Guild = guild) -> None:
-            if err:
-                print(f"[Player:{_guild.id}] {err}")
-            asyncio.run_coroutine_threadsafe(_next_track(_guild), bot.loop)
-
-        vc.play(source, after=_after)
-        await msg.edit(content=f"▶ Now playing: **{source.title}**")
+        await _disable_player_controls(st)
+        _begin_playback(guild, vc, source)
+        view = PlayerControlsView(guild.id)
+        st.player_message = msg
+        st.player_view    = view
+        await msg.edit(content=f"▶ Now playing: **{source.title}**", view=view)
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -903,6 +1714,61 @@ async def cmd_loop(ctx: commands.Context, mode: str = "") -> None:
     await ctx.send(labels[st.loop_mode])
 
 
+def _remove_from_queue(guild_id: int, pos: int) -> str:
+    """Remove a 1-indexed item from the guild's queue and return a status message."""
+    st = _gs(guild_id)
+    if not st.queue:
+        return "The queue is empty."
+    if not 1 <= pos <= len(st.queue):
+        return f"Invalid position. Pick a number between `1` and `{len(st.queue)}`."
+    lst = list(st.queue)
+    removed = lst.pop(pos - 1)
+    st.queue = collections.deque(lst)
+    return f"🗑 Removed **#{pos}**: {removed['title']}"
+
+
+def _skipto_in_queue(guild: discord.Guild, pos: int) -> str:
+    """Jump to 1-indexed track `pos` in the queue, dropping earlier queued items."""
+    st = _gs(guild.id)
+    vc = guild.voice_client
+    if not st.queue:
+        return "The queue is empty."
+    if not 1 <= pos <= len(st.queue):
+        return f"Invalid position. Pick a number between `1` and `{len(st.queue)}`."
+    lst = list(st.queue)
+    target = lst[pos - 1]
+    st.queue = collections.deque(lst[pos - 1:])
+    if vc and (vc.is_playing() or vc.is_paused()):
+        # Clear now_playing so LoopMode.TRACK/QUEUE doesn't re-insert ahead of target.
+        st.now_playing = None
+        _stop_vc(vc)
+    return f"⏭ Skipping to **#{pos}**: {target['title']}"
+
+
+@bot.command(name="remove", aliases=["rm"])
+@commands.guild_only()
+async def cmd_remove(ctx: commands.Context, position: str = "") -> None:
+    """!remove <number> — remove a track from the queue."""
+    try:
+        pos = int(position)
+    except ValueError:
+        await ctx.send("Usage: `!remove <queue number>`")
+        return
+    await ctx.send(_remove_from_queue(ctx.guild.id, pos))
+
+
+@bot.command(name="skipto", aliases=["jump"])
+@commands.guild_only()
+async def cmd_skipto(ctx: commands.Context, position: str = "") -> None:
+    """!skipto <number> — skip directly to a track in the queue."""
+    try:
+        pos = int(position)
+    except ValueError:
+        await ctx.send("Usage: `!skipto <queue number>`")
+        return
+    await ctx.send(_skipto_in_queue(ctx.guild, pos))
+
+
 @bot.command(name="clearqueue", aliases=["cq"])
 async def cmd_clearqueue(ctx: commands.Context) -> None:
     """!clearqueue — clear the queue without stopping the current track."""
@@ -933,6 +1799,412 @@ async def cmd_cookies(ctx: commands.Context) -> None:
         )
 
 
+def _hayat_status_text(guild_id: int) -> str:
+    """Return a short status summary for the guild's Hayat auto drop-in."""
+    st     = _gs(guild_id)
+    today  = _cairo_today()
+    count  = st.hayat_count if st.hayat_date == today else 0
+    state  = "enabled" if st.hayat_enabled else "disabled"
+    sounds = len(_hayat_sound_files())
+    return f"Status: **{state}** · Today: **{count}/{HAYAT_MAX_PER_DAY}** · Sounds: **{sounds}**"
+
+
+def _toggle_hayat(guild_id: int) -> str:
+    """Toggle Hayat auto drop-ins for the guild, persist it, and return status."""
+    st = _gs(guild_id)
+    st.hayat_enabled = not st.hayat_enabled
+    if not st.hayat_enabled:
+        st.next_hayat_at = None
+    _persisted_settings.setdefault(str(guild_id), {})["hayat_enabled"] = st.hayat_enabled
+    _save_guild_settings()
+    emoji = "✅" if st.hayat_enabled else "⏸"
+    label = "enabled" if st.hayat_enabled else "disabled"
+    return f"{emoji} Hayat auto drop-ins **{label}**.\n{_hayat_status_text(guild_id)}"
+
+
+def _next_prayer_info(times: dict[str, str]) -> tuple[str, str, int] | None:
+    """Return (prayer_name, 'HH:MM', unix_ts) for the next upcoming prayer in Cairo time."""
+    if not times:
+        return None
+    now = datetime.datetime.now(tz=CAIRO_TZ)
+    for p in PRAYER_NAMES:
+        hhmm = times.get(p)
+        if not hhmm:
+            continue
+        try:
+            h, m = map(int, hhmm.split(":"))
+            dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if dt > now:
+                return p, hhmm, int(dt.timestamp())
+        except Exception:
+            continue
+
+    if "Fajr" in times:
+        try:
+            h, m = map(int, times["Fajr"].split(":"))
+            dt = now.replace(hour=h, minute=m, second=0, microsecond=0) + datetime.timedelta(days=1)
+            return "Fajr", times["Fajr"], int(dt.timestamp())
+        except Exception:
+            pass
+    return None
+
+
+async def _adhan_time_response(
+    guild:         discord.Guild,
+    governorate:   str | None                 = None,
+    channel:       discord.TextChannel | None = None,
+    reset_channel: bool                       = False,
+) -> tuple[str | None, discord.Embed | None]:
+    """
+    Shared handler for !adhan-time and /adhan-time.
+    Returns (error_text, embed). Exactly one is non-None.
+    """
+    st = _gs(guild.id)
+    updated_parts: list[str] = []
+
+    if governorate is not None and governorate.strip():
+        resolved = _resolve_governorate(governorate)
+        if resolved is None:
+            return (
+                "❌ Unknown Egyptian governorate. Examples: `Cairo`, `Alexandria`, `Giza`, `Aswan`, `Suez`.",
+                None,
+            )
+        st.adhan_gov = resolved
+        _persisted_settings.setdefault(str(guild.id), {})["adhan_gov"] = resolved
+        _save_guild_settings()
+        updated_parts.append("Governorate")
+
+    if reset_channel:
+        st.adhan_channel_id = None
+        if str(guild.id) in _persisted_settings:
+            _persisted_settings[str(guild.id)].pop("adhan_channel_id", None)
+            _save_guild_settings()
+        updated_parts.append("Channel (Auto)")
+    elif channel is not None:
+        if not channel.permissions_for(guild.me).send_messages:
+            return f"❌ I don't have permission to send messages in {channel.mention}.", None
+        st.adhan_channel_id = channel.id
+        _persisted_settings.setdefault(str(guild.id), {})["adhan_channel_id"] = channel.id
+        _save_guild_settings()
+        updated_parts.append("Channel")
+
+    gov_key = st.adhan_gov
+    name_en, name_ar, _, _ = EGYPT_GOVERNORATES[gov_key]
+    times = await asyncio.get_running_loop().run_in_executor(None, _prayer_times_today, gov_key)
+
+    if updated_parts:
+        title = f"🕌 Adhan Updated ({', '.join(updated_parts)}) — {name_en} ({name_ar})"
+    else:
+        title = f"🕌 Adhan Times — {name_en} ({name_ar})"
+
+    embed = discord.Embed(title=title, colour=discord.Colour.gold())
+    if times:
+        nxt = _next_prayer_info(times)
+        next_name = nxt[0] if nxt else None
+        lines = []
+        for p in PRAYER_NAMES:
+            if p not in times:
+                continue
+            marker = " ⬅️" if p == next_name else ""
+            lines.append(f"{PRAYER_ARABIC[p]}: **{times[p]}**{marker}")
+        embed.description = "\n".join(lines)
+        if nxt:
+            np_name, np_time, np_ts = nxt
+            embed.add_field(
+                name="⏳ Next Prayer",
+                value=f"{PRAYER_ARABIC[np_name]} at **{np_time}** (<t:{np_ts}:R>)",
+                inline=False,
+            )
+    else:
+        embed.description = "⚠️ Could not fetch prayer times right now. Will retry automatically."
+
+    resolved_ch = _guild_text_channel(guild)
+    if st.adhan_channel_id and resolved_ch and resolved_ch.id == st.adhan_channel_id:
+        ch_text = f"{resolved_ch.mention} (custom)"
+    elif resolved_ch:
+        ch_text = f"{resolved_ch.mention} (auto)"
+    else:
+        ch_text = "None writable"
+    embed.add_field(name="📢 Announcement Channel", value=ch_text, inline=False)
+    embed.set_footer(text=f"Date: {_cairo_today()} · Africa/Cairo")
+    return None, embed
+
+
+@bot.command(name="adhan-time", aliases=["adhantime", "adhan"])
+@commands.guild_only()
+async def cmd_adhan_time(ctx: commands.Context, *, arg: str = "") -> None:
+    """!adhan-time [governorate | #channel | reset] — view or configure Adhan."""
+    raw = arg.strip()
+    channel: discord.TextChannel | None = None
+    governorate: str | None = None
+    reset_channel = False
+
+    if raw.lower() in ("reset", "auto"):
+        reset_channel = True
+    elif raw.startswith("<#") and raw.endswith(">") and raw[2:-1].isdigit():
+        ch = ctx.guild.get_channel(int(raw[2:-1]))
+        if isinstance(ch, discord.TextChannel):
+            channel = ch
+        else:
+            await ctx.send("❌ Please mention a valid text channel (e.g. `!adhan-time #general`).")
+            return
+    elif raw:
+        governorate = raw
+
+    err, embed = await _adhan_time_response(
+        ctx.guild, governorate=governorate, channel=channel, reset_channel=reset_channel
+    )
+    if err:
+        await ctx.send(err)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="hayat")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cmd_hayat(ctx: commands.Context, action: str = "") -> None:
+    """!hayat [test|toggle] — admin command to test or toggle hayat drop-ins."""
+    act = action.strip().lower()
+    if act == "test":
+        result = await _play_hayat_in_guild(ctx.guild, test_mode=True)
+        await ctx.send(result)
+    elif act == "toggle":
+        await ctx.send(_toggle_hayat(ctx.guild.id))
+    else:
+        await ctx.send(f"Usage: `!hayat <test|toggle>`\n{_hayat_status_text(ctx.guild.id)}")
+
+
+@cmd_hayat.error
+async def _cmd_hayat_error(ctx: commands.Context, error: Exception) -> None:
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("❌ Administrator permission required.")
+    elif isinstance(error, commands.NoPrivateMessage):
+        await ctx.send("❌ This command can only be used inside a server.")
+    else:
+        raise error
+
+
+async def _lyrics_response(guild_id: int, song: str | None = None) -> tuple[str | None, discord.Embed | None]:
+    """Fetch lyrics for `song` or the currently playing track."""
+    st = _gs(guild_id)
+    query = (song or "").strip()
+    if not query:
+        if st.now_playing:
+            query = st.now_playing["title"]
+        else:
+            return "❌ Nothing is playing — pass a song name, e.g. `/lyrics <song>`.", None
+
+    try:
+        track, artist, lyrics = await asyncio.get_running_loop().run_in_executor(
+            None, _fetch_lyrics, query
+        )
+    except Exception as exc:
+        return f"❌ Could not look up lyrics: {exc}", None
+
+    if not lyrics:
+        return f"❌ No lyrics found for `{_clean_song_title(query)}`.", None
+
+    title = f"📜 {track}" + (f" — {artist}" if artist else "")
+    if len(lyrics) > 3900:
+        lyrics = lyrics[:3900] + "\n… (truncated)"
+    embed = discord.Embed(title=title[:256], description=lyrics, colour=discord.Colour.blurple())
+    embed.set_footer(text="Source: lrclib.net")
+    return None, embed
+
+
+async def _play_sfx_in_channel(
+    guild:      discord.Guild,
+    channel:    discord.VoiceChannel,
+    sound_path: str,
+) -> str:
+    """Play a clip from the soundboard in `channel` without interrupting active music/Adhan."""
+    st = _gs(guild.id)
+    if st.adhan_playing or st.hayat_playing:
+        return "⏭ Skipped — Adhan or Hayat is currently playing."
+
+    perms = channel.permissions_for(guild.me)
+    if not perms.connect or not perms.speak:
+        return f"❌ Missing Connect/Speak permission in **{channel.name}**."
+
+    sound_name = os.path.basename(sound_path)
+    we_connected = False
+    vc: discord.VoiceClient | None = None
+
+    try:
+        existing_vc = guild.voice_client
+        if existing_vc and existing_vc.is_connected():
+            if existing_vc.is_playing() or existing_vc.is_paused():
+                return "⏸ Music is currently playing — pause or stop first to play a soundboard clip."
+            if existing_vc.channel.id != channel.id:
+                await existing_vc.move_to(channel)
+            vc = existing_vc
+        else:
+            vc = await channel.connect()
+            we_connected = True
+
+        async with st.lock:
+            if vc.is_playing() or vc.is_paused():
+                return "⏸ Music is currently playing — pause or stop first to play a soundboard clip."
+
+            done = asyncio.Event()
+            play_err: Exception | None = None
+
+            def _after(err) -> None:
+                nonlocal play_err
+                if err:
+                    play_err = err
+                bot.loop.call_soon_threadsafe(done.set)
+
+            vc.play(
+                discord.FFmpegPCMAudio(sound_path, options='-af "apad=pad_dur=2"'),
+                after=_after,
+            )
+            await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
+            if play_err:
+                return f"❌ Soundboard playback error: {play_err}"
+            await asyncio.sleep(1.0)
+
+        return f"🔊 Played `{sound_name}` in **{channel.name}**."
+    except asyncio.TimeoutError:
+        return "⚠️ Soundboard playback timed out."
+    except Exception as exc:
+        return f"❌ Could not play sound: {exc}"
+    finally:
+        if we_connected and not st.adhan_playing and vc and vc.is_connected():
+            try:
+                await vc.disconnect()
+            except Exception:
+                pass
+            st.idle_since = None
+
+
+class SoundboardView(discord.ui.View):
+    """Clickable button grid of soundboard clips from hayat.mp3 and sounds/."""
+
+    def __init__(self, entries: list[tuple[str, str]]) -> None:
+        super().__init__(timeout=300)
+        for idx, (filename, path) in enumerate(entries[:25]):
+            label = os.path.splitext(filename)[0][:80] or filename[:80]
+            btn = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.secondary,
+                row=idx // 5,
+            )
+            btn.callback = self._make_callback(path)
+            self.add_item(btn)
+
+    def _make_callback(self, path: str):
+        async def _callback(interaction: discord.Interaction) -> None:
+            if not interaction.guild:
+                return
+            user_voice = getattr(interaction.user, "voice", None)
+            if not user_voice or not user_voice.channel:
+                await interaction.response.send_message(
+                    "You must be in a voice channel first.", ephemeral=True
+                )
+                return
+            await interaction.response.defer(ephemeral=True)
+            result = await _play_sfx_in_channel(interaction.guild, user_voice.channel, path)
+            await interaction.followup.send(result, ephemeral=True)
+
+        return _callback
+
+
+def _sfx_menu_response() -> tuple[str | None, discord.Embed | None, discord.ui.View | None]:
+    """Build the soundboard embed + clickable buttons for all available sound files."""
+    entries = _sfx_entries()
+    if not entries:
+        return "❌ No sounds found in `sounds/` or `hayat.mp3`.", None, None
+    lines = [f"`{i}.` `{name}`" for i, (name, _) in enumerate(entries, 1)]
+    embed = discord.Embed(
+        title="🎛️ Soundboard",
+        description="\n".join(lines),
+        colour=discord.Colour.teal(),
+    )
+    note = " (showing first 25 buttons)" if len(entries) > 25 else ""
+    embed.set_footer(text=f"Click a button below or use /sfx <name>{note}.")
+    return None, embed, SoundboardView(entries)
+
+
+@bot.command(name="lyrics", aliases=["ly"])
+@commands.guild_only()
+async def cmd_lyrics(ctx: commands.Context, *, song: str = "") -> None:
+    """!lyrics [song] — show lyrics for the current track or a searched song."""
+    err, embed = await _lyrics_response(ctx.guild.id, song or None)
+    if err:
+        await ctx.send(err)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="fav", aliases=["favorite", "favorites"])
+@commands.guild_only()
+async def cmd_fav(ctx: commands.Context, action: str = "list", *, args: str = "") -> None:
+    """!fav [list|save|play|delete] — manage and play saved server favorites."""
+    act = action.strip().lower()
+    if act in ("list", "ls", ""):
+        await ctx.send(embed=_fav_list_embed(ctx.guild.id))
+        return
+
+    if act == "save":
+        parts = args.strip().split(maxsplit=1)
+        if not parts:
+            await ctx.send("Usage: `!fav save <name> [URL or search]`")
+            return
+        name = parts[0]
+        query = parts[1] if len(parts) > 1 else None
+        await ctx.send(_fav_save(ctx.guild.id, name, query))
+        return
+
+    if act == "play":
+        name = args.strip()
+        if not name:
+            await ctx.send("Usage: `!fav play <name>`")
+            return
+        entry = _get_favorites(ctx.guild.id).get(name.casefold())
+        if not entry:
+            await ctx.send(f"❌ Favorite `{name}` not found. Use `!fav list` to see saved items.")
+            return
+        vc = await _ensure_voice(ctx)
+        if vc:
+            await _do_play(ctx.guild, ctx.channel, vc, entry["url"])
+        return
+
+    if act in ("delete", "del", "rm", "remove"):
+        name = args.strip()
+        if not name:
+            await ctx.send("Usage: `!fav delete <name>`")
+            return
+        await ctx.send(_fav_delete(ctx.guild.id, name))
+        return
+
+    await ctx.send("Usage: `!fav <list|save|play|delete> ...`")
+
+
+@bot.command(name="sfx", aliases=["sound", "soundboard"])
+@commands.guild_only()
+async def cmd_sfx(ctx: commands.Context, *, sound: str = "") -> None:
+    """!sfx [name] — open the soundboard or play a clip from sounds/."""
+    if not sound.strip():
+        err, embed, view = _sfx_menu_response()
+        if err:
+            await ctx.send(err)
+        else:
+            await ctx.send(embed=embed, view=view)
+        return
+
+    resolved = _resolve_sfx(sound)
+    if not resolved:
+        await ctx.send(f"❌ Sound `{sound}` not found. Run `!sfx` to see all available sounds.")
+        return
+    if not ctx.author.voice:
+        await ctx.send("You must be in a voice channel first.")
+        return
+    _, path = resolved
+    await ctx.send(await _play_sfx_in_channel(ctx.guild, ctx.author.voice.channel, path))
+
+
 @bot.command(name="help", aliases=["h"])
 async def cmd_help(ctx: commands.Context) -> None:
     """!help — show all available commands."""
@@ -940,20 +2212,25 @@ async def cmd_help(ctx: commands.Context) -> None:
     embed.add_field(
         name="🎵 Music",
         value=(
-            "`!play <URL or search>` — play or queue a track\n"
+            "`!play <URL, playlist, or search>` — play or queue track(s)\n"
             "`!pause` / `!resume` / `!skip` / `!stop`\n"
             "`!queue` — view the queue\n"
             "`!nowplaying` — show the current track\n"
+            "`!remove <number>` · `!skipto <number>` — manage queue\n"
             "`!volume [0-200]` — get or set volume\n"
             "`!shuffle` — randomise the queue\n"
             "`!loop [off|track|queue]` — set loop mode\n"
-            "`!clearqueue` — empty the queue"
+            "`!clearqueue` — empty the queue\n"
+            "`!lyrics [song]` — show song lyrics\n"
+            "`!fav <list|save|play|delete>` — saved favorites"
         ),
         inline=False,
     )
     embed.add_field(
         name="✨ Other",
         value=(
+            "`!sfx [name]` — soundboard from `sounds/`\n"
+            "`!adhan-time [governorate]` — view or set Adhan governorate\n"
             "`!inspire` — random motivational quote\n"
             "`!cookies` — check YouTube cookie status\n"
             "`!help` — show this message"
@@ -968,23 +2245,32 @@ async def cmd_help(ctx: commands.Context) -> None:
 # │  Slash commands                                                             │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-@bot.tree.command(name="play", description="Play or queue a YouTube track (URL or search terms)")
-@app_commands.describe(query="YouTube URL or search terms")
-async def slash_play(interaction: discord.Interaction, query: str) -> None:
-    await interaction.response.defer()
-    if not interaction.user.voice:
+async def _ensure_voice_interaction(interaction: discord.Interaction) -> discord.VoiceClient | None:
+    """Connect to / move to the invoking interaction user's voice channel (after defer)."""
+    user_voice = getattr(interaction.user, "voice", None)
+    if not user_voice or not user_voice.channel:
         await interaction.followup.send("You must be in a voice channel first.")
-        return
+        return None
     vc = interaction.guild.voice_client
     try:
         if vc is None or not vc.is_connected():
-            vc = await interaction.user.voice.channel.connect()
-        elif vc.channel != interaction.user.voice.channel:
-            await vc.move_to(interaction.user.voice.channel)
+            return await user_voice.channel.connect()
+        if vc.channel != user_voice.channel:
+            await vc.move_to(user_voice.channel)
+        return vc
     except Exception as exc:
         await interaction.followup.send(f"Could not join voice channel: {exc}")
-        return
-    await _do_play(interaction.guild, interaction.channel, vc, query)
+        return None
+
+
+@bot.tree.command(name="play", description="Play or queue a YouTube track (URL or search terms)")
+@app_commands.guild_only()
+@app_commands.describe(query="YouTube URL or search terms")
+async def slash_play(interaction: discord.Interaction, query: str) -> None:
+    await interaction.response.defer()
+    vc = await _ensure_voice_interaction(interaction)
+    if vc:
+        await _do_play(interaction.guild, interaction.channel, vc, query, interaction=interaction)
 
 
 @bot.tree.command(name="skip", description="Skip the current track")
@@ -1112,10 +2398,224 @@ async def slash_loop(interaction: discord.Interaction, mode: str) -> None:
     await interaction.response.send_message(labels[st.loop_mode])
 
 
+@bot.tree.command(name="remove", description="Remove a track from the queue")
+@app_commands.guild_only()
+@app_commands.describe(position="Queue position number (1, 2, ...)")
+async def slash_remove(interaction: discord.Interaction, position: int) -> None:
+    await interaction.response.send_message(_remove_from_queue(interaction.guild.id, position))
+
+
+@bot.tree.command(name="skipto", description="Skip directly to a track in the queue")
+@app_commands.guild_only()
+@app_commands.describe(position="Queue position number (1, 2, ...)")
+async def slash_skipto(interaction: discord.Interaction, position: int) -> None:
+    await interaction.response.send_message(_skipto_in_queue(interaction.guild, position))
+
+
 @bot.tree.command(name="inspire", description="Get a random inspirational quote")
 async def slash_inspire(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     await interaction.followup.send(_get_quote())
+
+
+@bot.tree.command(name="hayat", description="Admin: test or toggle the automatic hayat drop-in")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(action="Action to perform")
+@app_commands.choices(action=[
+    app_commands.Choice(name="test",   value="test"),
+    app_commands.Choice(name="toggle", value="toggle"),
+])
+async def slash_hayat(interaction: discord.Interaction, action: str) -> None:
+    if (
+        not interaction.guild
+        or not isinstance(interaction.user, discord.Member)
+        or not interaction.user.guild_permissions.administrator
+    ):
+        await interaction.response.send_message(
+            "❌ Administrator permission required.", ephemeral=True
+        )
+        return
+
+    if action == "test":
+        await interaction.response.defer(ephemeral=True)
+        result = await _play_hayat_in_guild(interaction.guild, test_mode=True)
+        await interaction.followup.send(result, ephemeral=True)
+    else:
+        await interaction.response.send_message(
+            _toggle_hayat(interaction.guild.id), ephemeral=True
+        )
+
+
+@bot.tree.command(
+    name="adhan-time",
+    description="View or set the Egyptian governorate and text channel for Adhan",
+)
+@app_commands.guild_only()
+@app_commands.describe(
+    governorate="Egyptian governorate (leave empty to keep current)",
+    channel="Custom text channel for Adhan alerts",
+    reset_channel="Set True to switch Adhan alerts back to automatic channel selection",
+)
+async def slash_adhan_time(
+    interaction:   discord.Interaction,
+    governorate:   str | None                 = None,
+    channel:       discord.TextChannel | None = None,
+    reset_channel: bool                       = False,
+) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message(
+            "❌ This command can only be used inside a server.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer()
+    err, embed = await _adhan_time_response(
+        interaction.guild,
+        governorate=governorate,
+        channel=channel,
+        reset_channel=reset_channel,
+    )
+    if err:
+        await interaction.followup.send(err)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
+@slash_adhan_time.autocomplete("governorate")
+async def _adhan_gov_autocomplete(
+    interaction: discord.Interaction,
+    current:     str,
+) -> list[app_commands.Choice[str]]:
+    q = current.strip().casefold()
+    choices: list[app_commands.Choice[str]] = []
+    for key, (name_en, name_ar, _, _) in EGYPT_GOVERNORATES.items():
+        if not q or q in key.casefold() or q in name_en.casefold() or q in name_ar.casefold():
+            choices.append(app_commands.Choice(name=f"{name_en} ({name_ar})", value=key))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(name="lyrics", description="Show lyrics for the current track or a searched song")
+@app_commands.guild_only()
+@app_commands.describe(song="Song name (leave empty to use the currently playing track)")
+async def slash_lyrics(interaction: discord.Interaction, song: str | None = None) -> None:
+    await interaction.response.defer()
+    err, embed = await _lyrics_response(interaction.guild.id, song)
+    if err:
+        await interaction.followup.send(err)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="sfx", description="Open the soundboard or play a clip from sounds/")
+@app_commands.guild_only()
+@app_commands.describe(sound="Sound clip to play (leave empty to show the soundboard)")
+async def slash_sfx(interaction: discord.Interaction, sound: str | None = None) -> None:
+    if not sound:
+        err, embed, view = _sfx_menu_response()
+        if err:
+            await interaction.response.send_message(err, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, view=view)
+        return
+
+    resolved = _resolve_sfx(sound)
+    if not resolved:
+        await interaction.response.send_message(
+            f"❌ Sound `{sound}` not found. Run `/sfx` with no arguments to see the list.",
+            ephemeral=True,
+        )
+        return
+    user_voice = getattr(interaction.user, "voice", None)
+    if not user_voice or not user_voice.channel:
+        await interaction.response.send_message("You must be in a voice channel first.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    _, path = resolved
+    result = await _play_sfx_in_channel(interaction.guild, user_voice.channel, path)
+    await interaction.followup.send(result, ephemeral=True)
+
+
+@slash_sfx.autocomplete("sound")
+async def _sfx_autocomplete(
+    interaction: discord.Interaction,
+    current:     str,
+) -> list[app_commands.Choice[str]]:
+    q = current.strip().casefold()
+    choices: list[app_commands.Choice[str]] = []
+    for name, _ in _sfx_entries():
+        if not q or q in name.casefold():
+            choices.append(app_commands.Choice(name=name[:100], value=name[:100]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+fav_group = app_commands.Group(
+    name="fav",
+    description="Save and play favorite tracks or playlists",
+    guild_only=True,
+)
+
+
+async def _fav_autocomplete(
+    interaction: discord.Interaction,
+    current:     str,
+) -> list[app_commands.Choice[str]]:
+    if not interaction.guild:
+        return []
+    q = current.strip().casefold()
+    choices: list[app_commands.Choice[str]] = []
+    for entry in sorted(_get_favorites(interaction.guild.id).values(), key=lambda e: e["name"].casefold()):
+        n = entry["name"]
+        if not q or q in n.casefold() or q in entry["title"].casefold():
+            label = f"{n} — {entry['title']}"[:100]
+            choices.append(app_commands.Choice(name=label, value=n[:100]))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@fav_group.command(name="list", description="List saved favorites")
+async def slash_fav_list(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(embed=_fav_list_embed(interaction.guild.id))
+
+
+@fav_group.command(name="save", description="Save a track/playlist (or the currently playing song)")
+@app_commands.describe(name="Short name for this favorite", query="URL or search (leave empty for current song)")
+async def slash_fav_save(
+    interaction: discord.Interaction,
+    name:        str,
+    query:       str | None = None,
+) -> None:
+    await interaction.response.send_message(_fav_save(interaction.guild.id, name, query))
+
+
+@fav_group.command(name="play", description="Play a saved favorite")
+@app_commands.describe(name="Saved favorite name")
+@app_commands.autocomplete(name=_fav_autocomplete)
+async def slash_fav_play(interaction: discord.Interaction, name: str) -> None:
+    entry = _get_favorites(interaction.guild.id).get(name.strip().casefold())
+    if not entry:
+        await interaction.response.send_message(f"❌ Favorite `{name}` not found.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    vc = await _ensure_voice_interaction(interaction)
+    if vc:
+        await _do_play(interaction.guild, interaction.channel, vc, entry["url"], interaction=interaction)
+
+
+@fav_group.command(name="delete", description="Delete a saved favorite")
+@app_commands.describe(name="Saved favorite name")
+@app_commands.autocomplete(name=_fav_autocomplete)
+async def slash_fav_delete(interaction: discord.Interaction, name: str) -> None:
+    await interaction.response.send_message(_fav_delete(interaction.guild.id, name))
+
+
+bot.tree.add_command(fav_group)
 
 
 @bot.tree.command(name="help", description="Show all available commands")
@@ -1124,19 +2624,27 @@ async def slash_help(interaction: discord.Interaction) -> None:
     embed.add_field(
         name="🎵 Music",
         value=(
-            "`/play <query>` — play or queue a track\n"
+            "`/play <query>` — play or queue track(s) or a playlist\n"
             "`/pause` · `/resume` · `/skip` · `/stop`\n"
             "`/queue` — view the queue\n"
             "`/nowplaying` — current track info\n"
+            "`/remove <position>` · `/skipto <position>` — manage queue\n"
             "`/volume [0-200]` — get or set volume\n"
             "`/shuffle` — randomise the queue\n"
-            "`/loop [off|track|queue]` — set loop mode"
+            "`/loop [off|track|queue]` — set loop mode\n"
+            "`/lyrics [song]` — show song lyrics\n"
+            "`/fav <list|save|play|delete>` — saved favorites"
         ),
         inline=False,
     )
     embed.add_field(
         name="✨ Other",
-        value="`/inspire` — motivational quote\n`/help` — this message",
+        value=(
+            "`/sfx [sound]` — soundboard from `sounds/`\n"
+            "`/adhan-time [governorate]` — view or set Adhan governorate\n"
+            "`/inspire` — motivational quote\n"
+            "`/help` — this message"
+        ),
         inline=False,
     )
     embed.set_footer(text="All slash commands also available with the ! prefix.")
@@ -1148,9 +2656,12 @@ async def slash_help(interaction: discord.Interaction) -> None:
 # └─────────────────────────────────────────────────────────────────────────────┘
 
 load_dotenv()
+if not os.getenv("TOKEN"):
+    load_dotenv(os.path.join(BASE_DIR, "token.env"))
+
 TOKEN = os.getenv("TOKEN")
 if not TOKEN:
-    raise RuntimeError("TOKEN not set — add it to your .env file.")
+    raise RuntimeError("TOKEN not set — add it to your .env or token.env file.")
 
 
 async def _main() -> None:
