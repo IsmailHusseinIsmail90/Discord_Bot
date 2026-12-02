@@ -98,8 +98,9 @@ PRAYER_ARABIC = {
 
 # Name of the Discord role to ping at prayer time.
 # Create this role on your server; members subscribe to receive adhan pings.
-PRAYER_ROLE_NAME  = "Prayer"
-DEFAULT_ADHAN_GOV = "Cairo"
+PRAYER_ROLE_NAME         = "Prayer"
+DEFAULT_ADHAN_GOV        = "Cairo"
+DEFAULT_ADHAN_CHANNEL_ID = 1577650242525073601
 
 # All 27 Egyptian governorates: key -> (English name, Arabic name, lat, lon)
 EGYPT_GOVERNORATES: dict[str, tuple[str, str, float, float]] = {
@@ -251,12 +252,13 @@ def _occupied_voice_channels(guild: discord.Guild) -> list[discord.VoiceChannel]
 
 
 def _guild_text_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Return the guild's configured Adhan text channel, preferred channel, or any writable one."""
+    """Return the guild's configured Adhan text channel, default channel, or any writable one."""
     st = _gs(guild.id)
-    if st.adhan_channel_id:
-        custom = guild.get_channel(st.adhan_channel_id)
-        if isinstance(custom, discord.TextChannel) and custom.permissions_for(guild.me).send_messages:
-            return custom
+    for ch_id in (st.adhan_channel_id, DEFAULT_ADHAN_CHANNEL_ID):
+        if ch_id:
+            ch = guild.get_channel(ch_id)
+            if isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages:
+                return ch
     return (
         discord.utils.get(guild.text_channels, name="🖐general")
         or discord.utils.get(guild.text_channels, name="عام")
