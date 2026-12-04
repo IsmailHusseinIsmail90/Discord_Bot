@@ -288,12 +288,20 @@ def _is_url(text: str) -> bool:
 
 
 def _is_playlist_url(text: str) -> bool:
-    """Return True if `text` is a playlist URL (not a single-video watch link)."""
+    """
+    Return True if `text` is a playlist URL (including watch?v=...&list=PL...,
+    but skipping auto-generated &list=RD... YouTube Mixes on watch links).
+    """
     if not _is_url(text):
         return False
     parsed = urlparse(text.strip())
     qs = parse_qs(parsed.query)
-    return "list" in qs and ("/playlist" in parsed.path.lower() or "v" not in qs)
+    if "list" not in qs:
+        return False
+    if "/playlist" in parsed.path.lower() or "v" not in qs:
+        return True
+    list_id = qs["list"][0]
+    return not list_id.startswith("RD")
 
 
 def _hayat_sound_files() -> list[str]:
