@@ -890,25 +890,29 @@ def _ffmpeg_before_options(
     return " ".join(parts)
 
 
-def _ffmpeg_options(volume: float = 1.0) -> str:
+def _ffmpeg_options(volume: float = 1.0, *, codec: str = "libopus") -> str:
     """
-    Build FFmpeg output options: strip non-audio streams and apply volume in C
-    only when it differs from 100%.
+    Build FFmpeg output options: strip non-audio streams, use fastest Opus
+    complexity when encoding with libopus, and apply volume only when != 100%.
     """
+    parts = ["-vn", "-sn", "-dn"]
+    if codec == "libopus":
+        parts.extend(["-compression_level", "0"])
     vol = min(max(volume, 0.0), 2.0)
-    if abs(vol - 1.0) < 1e-4:
-        return "-vn -sn -dn"
-    return f"-vn -sn -dn -af volume={vol:.4f}"
+    if abs(vol - 1.0) >= 1e-4:
+        parts.extend(["-af", f"volume={vol:.4f}"])
+    return " ".join(parts)
 
 
 def _local_opus_source(path: str, *, pad_seconds: int = 0) -> discord.FFmpegOpusAudio:
     """Build a single-threaded FFmpegOpusAudio source for local clips (skips Python Opus encoding)."""
-    opts = "-vn -sn -dn"
+    opts = "-vn -sn -dn -compression_level 0"
     if pad_seconds > 0:
-        opts = f'-vn -sn -dn -af "apad=pad_dur={pad_seconds}"'
+        opts = f'-vn -sn -dn -compression_level 0 -af "apad=pad_dur={pad_seconds}"'
     return discord.FFmpegOpusAudio(
         path,
         codec="libopus",
+        bitrate=96,
         before_options="-threads 1",
         options=opts,
     )
@@ -1015,7 +1019,7 @@ class YTDLPSource(discord.FFmpegOpusAudio):
         def _extract() -> dict:
             data = _ydl_extract(
                 _make_query(query),
-                format="bestaudio/best",
+                format="bestaudio[acodec=opus][protocol=https]/bestaudio[acodec=opus]/bestaudio/best",
                 noplaylist=True,
             )
             if "entries" in data:
@@ -1061,14 +1065,14 @@ class YTDLPSource(discord.FFmpegOpusAudio):
         codec      = "copy" if (is_unity and is_opus) else "libopus"
 
         raw_abr = info.get("abr")
-        bitrate = int(min(max(raw_abr, 64), 256)) if isinstance(raw_abr, (int, float)) and raw_abr > 0 else 128
+        bitrate = int(min(max(raw_abr, 64), 128)) if isinstance(raw_abr, (int, float)) and raw_abr > 0 else 96
 
         return cls(
             stream_url,
             title=info["title"],
             url=info["webpage_url"],
             before_options=_ffmpeg_before_options(stream_url, info.get("http_headers")),
-            options=_ffmpeg_options(volume),
+            options=_ffmpeg_options(volume, codec=codec),
             codec=codec,
             bitrate=bitrate,
         )
