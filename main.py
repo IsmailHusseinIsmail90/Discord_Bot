@@ -37,6 +37,7 @@ import json
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -98,8 +99,14 @@ PRAYER_ARABIC = {
 
 # Name of the Discord role to ping at prayer time.
 # Create this role on your server; members subscribe to receive adhan pings.
-PRAYER_ROLE_NAME  = "Prayer"
-DEFAULT_ADHAN_GOV = "Cairo"
+PRAYER_ROLE_NAME         = "Prayer"
+DEFAULT_ADHAN_GOV        = "Cairo"
+DEFAULT_ADHAN_CHANNEL_ID = 1577650242525073601
+
+SUPPORTED_GAMES: dict[str, str] = {
+    "fortnite": "Fortnite",
+    "steam":    "Steam",
+}
 
 # All 27 Egyptian governorates: key -> (English name, Arabic name, lat, lon)
 EGYPT_GOVERNORATES: dict[str, tuple[str, str, float, float]] = {
@@ -154,6 +161,7 @@ class GuildState:
         self,
         adhan_gov:        str        = DEFAULT_ADHAN_GOV,
         adhan_channel_id: int | None = None,
+        adhan_enabled:    bool       = True,
         hayat_enabled:    bool       = True,
     ) -> None:
         self.lock:             asyncio.Lock             = asyncio.Lock()
@@ -167,6 +175,7 @@ class GuildState:
         self.player_view:      discord.ui.View | None   = None
         self.adhan_gov:        str                      = adhan_gov
         self.adhan_channel_id: int | None               = adhan_channel_id
+        self.adhan_enabled:    bool                     = adhan_enabled
         self.last_adhan_key:   str                      = ""     # "<DD-MM-YYYY>:<prayer>"
         self.adhan_playing:    bool                     = False
         self.hayat_playing:    bool                     = False
@@ -210,10 +219,12 @@ def _gs(guild_id: int) -> GuildState:
             gov = DEFAULT_ADHAN_GOV
         raw_ch = saved.get("adhan_channel_id")
         adhan_channel_id = raw_ch if isinstance(raw_ch, int) else None
+        adhan_enabled = bool(saved.get("adhan_enabled", True))
         hayat_enabled = bool(saved.get("hayat_enabled", True))
         _state[guild_id] = GuildState(
             adhan_gov=gov,
             adhan_channel_id=adhan_channel_id,
+            adhan_enabled=adhan_enabled,
             hayat_enabled=hayat_enabled,
         )
     return _state[guild_id]
@@ -224,6 +235,9 @@ def _gs(guild_id: int) -> GuildState:
 # └─────────────────────────────────────────────────────────────────────────────┘
 
 _prayer_cache: dict[str, dict] = {}   # gov -> {"date": "DD-MM-YYYY", "times": {name: "HH:MM"}}
+_http: requests.Session = requests.Session()
+_sound_files_cache: tuple[float | None, bool, list[str]] | None = None
+_startup_done: bool = False
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -251,12 +265,13 @@ def _occupied_voice_channels(guild: discord.Guild) -> list[discord.VoiceChannel]
 
 
 def _guild_text_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Return the guild's configured Adhan text channel, preferred channel, or any writable one."""
+    """Return the guild's configured Adhan text channel, default channel, or any writable one."""
     st = _gs(guild.id)
-    if st.adhan_channel_id:
-        custom = guild.get_channel(st.adhan_channel_id)
-        if isinstance(custom, discord.TextChannel) and custom.permissions_for(guild.me).send_messages:
-            return custom
+    for ch_id in (st.adhan_channel_id, DEFAULT_ADHAN_CHANNEL_ID):
+        if ch_id:
+            ch = guild.get_channel(ch_id)
+            if isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).send_messages:
+                return ch
     return (
         discord.utils.get(guild.text_channels, name="🖐general")
         or discord.utils.get(guild.text_channels, name="عام")
@@ -273,25 +288,44 @@ def _is_url(text: str) -> bool:
 
 
 def _is_playlist_url(text: str) -> bool:
-    """Return True if `text` is a playlist URL (not a single-video watch link)."""
+    """
+    Return True if `text` is a playlist URL (including watch?v=...&list=PL...,
+    but skipping auto-generated &list=RD... YouTube Mixes on watch links).
+    """
     if not _is_url(text):
         return False
     parsed = urlparse(text.strip())
     qs = parse_qs(parsed.query)
-    return "list" in qs and ("/playlist" in parsed.path.lower() or "v" not in qs)
+    if "list" not in qs:
+        return False
+    if "/playlist" in parsed.path.lower() or "v" not in qs:
+        return True
+    list_id = qs["list"][0]
+    return not list_id.startswith("RD")
 
 
 def _hayat_sound_files() -> list[str]:
-    """Return all available sound files (hayat.mp3 plus any audio in sounds/)."""
+    """Return all available sound files (hayat.mp3 plus any audio in sounds/), cached by mtime."""
+    global _sound_files_cache
+    hayat_exists = os.path.isfile(HAYAT_FILE)
+    try:
+        dir_mtime = os.path.getmtime(SOUNDS_DIR)
+    except OSError:
+        dir_mtime = None
+
+    if _sound_files_cache and _sound_files_cache[0] == dir_mtime and _sound_files_cache[1] == hayat_exists:
+        return _sound_files_cache[2]
+
     files: list[str] = []
-    if os.path.isfile(HAYAT_FILE):
+    if hayat_exists:
         files.append(HAYAT_FILE)
-    if os.path.isdir(SOUNDS_DIR):
+    if dir_mtime is not None:
         for name in sorted(os.listdir(SOUNDS_DIR)):
             if name.lower().endswith(AUDIO_EXTENSIONS):
                 full = os.path.join(SOUNDS_DIR, name)
                 if os.path.isfile(full):
                     files.append(full)
+    _sound_files_cache = (dir_mtime, hayat_exists, files)
     return files
 
 
@@ -338,7 +372,7 @@ def _clean_song_title(title: str) -> str:
 
 def _fetch_lyrics(query: str) -> tuple[str | None, str | None, str | None]:
     """Query lrclib.net for lyrics; returns (track, artist, lyrics) or (None, None, None)."""
-    resp = requests.get(
+    resp = _http.get(
         "https://lrclib.net/api/search",
         params={"q": _clean_song_title(query)},
         timeout=10,
@@ -416,6 +450,340 @@ def _fav_list_embed(guild_id: int) -> discord.Embed:
     return embed
 
 
+def _resolve_game(game: str) -> str | None:
+    """Normalize a game key or alias to a SUPPORTED_GAMES key."""
+    g = game.strip().casefold()
+    aliases = {
+        "fn": "fortnite", "fort": "fortnite", "fortnite": "fortnite",
+        "st": "steam", "steam": "steam",
+    }
+    return aliases.get(g)
+
+
+def _get_user_profiles(user_id: int) -> dict[str, str]:
+    """Return {game_key: linked_player} for a Discord user."""
+    profiles = _persisted_settings.setdefault("user_profiles", {})
+    if not isinstance(profiles, dict):
+        profiles = {}
+        _persisted_settings["user_profiles"] = profiles
+    entry = profiles.setdefault(str(user_id), {})
+    return entry if isinstance(entry, dict) else {}
+
+
+def _set_user_profile(user_id: int, game: str, player: str) -> str:
+    """Save a linked game username/ID for a Discord user."""
+    game_key = _resolve_game(game)
+    if not game_key:
+        return f"❌ Unsupported game `{game}`. Supported: {', '.join(SUPPORTED_GAMES.values())}."
+    clean = player.strip()
+    if not clean or len(clean) > 120:
+        return "❌ Player name/ID must be between 1 and 120 characters."
+    profiles = _get_user_profiles(user_id)
+    profiles[game_key] = clean
+    _save_guild_settings()
+    return f"🔗 Linked **{SUPPORTED_GAMES[game_key]}** account: `{clean}`"
+
+
+def _unlink_user_profile(user_id: int, game: str) -> str:
+    """Remove a linked game account for a Discord user."""
+    game_key = _resolve_game(game)
+    if not game_key:
+        return f"❌ Unsupported game `{game}`. Supported: {', '.join(SUPPORTED_GAMES.values())}."
+    profiles = _get_user_profiles(user_id)
+    if game_key not in profiles:
+        return f"❌ No **{SUPPORTED_GAMES[game_key]}** account linked."
+    profiles.pop(game_key)
+    _save_guild_settings()
+    return f"🗑 Unlinked your **{SUPPORTED_GAMES[game_key]}** account."
+
+
+def _profile_embed(member: discord.User | discord.Member) -> discord.Embed:
+    """Build an Embed showing a user's linked gaming profiles."""
+    profiles = _get_user_profiles(member.id)
+    embed = discord.Embed(
+        title=f"🎮 {member.display_name}'s Gaming Profiles",
+        colour=discord.Colour.blurple(),
+    )
+    if member.display_avatar:
+        embed.set_thumbnail(url=member.display_avatar.url)
+    lines = []
+    for key, label in SUPPORTED_GAMES.items():
+        val = profiles.get(key)
+        lines.append(f"• **{label}**: `{val}`" if val else f"• **{label}**: *Not linked*")
+    embed.description = "\n".join(lines)
+    embed.set_footer(text="Use /link <game> <username> to link an account.")
+    return embed
+
+
+def _fetch_fortnite_stats(username: str) -> tuple[str | None, discord.Embed | None]:
+    """Fetch Fortnite Battle Royale stats from fortnite-api.com."""
+    api_key = os.getenv("FORTNITE_API_KEY", "").strip()
+    if not api_key:
+        return "❌ `FORTNITE_API_KEY` is not set. Get a free key at https://dash.fortnite-api.com/", None
+
+    resp = _http.get(
+        "https://fortnite-api.com/v2/stats/br/v2",
+        headers={"Authorization": api_key},
+        params={"name": username},
+        timeout=10,
+    )
+    if resp.status_code == 404:
+        return f"❌ Fortnite player `{username}` not found.", None
+    if resp.status_code == 403:
+        return f"🔒 `{username}`'s Fortnite stats are private.", None
+    if resp.status_code != 200:
+        return f"❌ Fortnite API returned status {resp.status_code}.", None
+
+    data = resp.json().get("data") or {}
+    acct = data.get("account") or {}
+    bp   = data.get("battlePass") or {}
+    all_stats = (data.get("stats") or {}).get("all") or {}
+    overall = all_stats.get("overall") or {}
+
+    if not overall:
+        return f"❌ No Battle Royale stats found for `{acct.get('name', username)}`.", None
+
+    hours = overall.get("minutesPlayed", 0) / 60.0
+    embed = discord.Embed(
+        title=f"🎯 Fortnite Stats — {acct.get('name', username)}",
+        colour=discord.Colour.blue(),
+    )
+    embed.add_field(name="🏆 Wins", value=f"**{overall.get('wins', 0):,}**", inline=True)
+    embed.add_field(name="📈 Win Rate", value=f"**{overall.get('winRate', 0):.1f}%**", inline=True)
+    embed.add_field(name="⚔️ K/D", value=f"**{overall.get('kd', 0):.2f}**", inline=True)
+    embed.add_field(name="💀 Kills", value=f"**{overall.get('kills', 0):,}**", inline=True)
+    embed.add_field(name="🎮 Matches", value=f"**{overall.get('matches', 0):,}**", inline=True)
+    embed.add_field(name="⏱️ Playtime", value=f"**{hours:,.1f} hrs**", inline=True)
+
+    mode_lines = []
+    for mode_key, label in (("solo", "Solo"), ("duo", "Duo"), ("squad", "Squad")):
+        m = all_stats.get(mode_key)
+        if m:
+            mode_lines.append(
+                f"**{label}**: {m.get('wins', 0):,} wins · {m.get('kd', 0):.2f} K/D · {m.get('matches', 0):,} matches"
+            )
+    if mode_lines:
+        embed.add_field(name="📊 By Mode", value="\n".join(mode_lines), inline=False)
+
+    bp_level = bp.get("level")
+    if bp_level is not None:
+        embed.set_footer(text=f"Battle Pass Level {bp_level} · fortnite-api.com")
+    return None, embed
+
+
+def _fetch_fortnite_shop(search: str | None = None) -> tuple[str | None, discord.Embed | None]:
+    """Fetch today's Fortnite Item Shop from fortnite-api.com (no API key needed)."""
+    resp = _http.get("https://fortnite-api.com/v2/shop", timeout=10)
+    if resp.status_code != 200:
+        return f"❌ Could not fetch Fortnite Item Shop (status {resp.status_code}).", None
+
+    data = resp.json().get("data") or {}
+    entries = data.get("entries") or []
+    q = (search or "").strip().casefold()
+
+    items: list[tuple[str, int, str | None]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        bundle = entry.get("bundle") or {}
+        br_items = entry.get("brItems") or []
+        if not bundle and not br_items:
+            continue
+        name = bundle.get("name") or (br_items[0].get("name") if br_items else None)
+        if not name:
+            continue
+        if q and q not in name.casefold():
+            continue
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        price = entry.get("finalPrice", entry.get("regularPrice", 0))
+        img = bundle.get("image") or ((br_items[0].get("images") or {}).get("icon") if br_items else None)
+        items.append((name, price, img))
+
+    if not items:
+        msg = f"❌ No shop items matching `{search}`." if q else "❌ Shop is currently empty."
+        return msg, None
+
+    shown = items[:20]
+    lines = [f"• **{name}** — `{price:,} V-Bucks`" for name, price, _ in shown]
+    title = f"🛒 Fortnite Item Shop — Search: {search}" if q else "🛒 Fortnite Item Shop Today"
+    embed = discord.Embed(title=title[:256], description="\n".join(lines), colour=discord.Colour.purple())
+    thumb = next((img for _, _, img in shown if img), None)
+    if thumb:
+        embed.set_thumbnail(url=thumb)
+    extra = f"Showing {len(shown)} of {len(items)} items"
+    embed.set_footer(text=f"{extra} · fortnite-api.com")
+    return None, embed
+
+
+def _resolve_steam_id(query: str, api_key: str) -> str | None:
+    """Resolve a SteamID64, profile URL, or vanity name into a 17-digit SteamID64."""
+    q = query.strip().rstrip("/")
+    if re.fullmatch(r"7656119\d{10}", q):
+        return q
+
+    m_prof = re.search(r"steamcommunity\.com/profiles/(\d{17})", q, re.IGNORECASE)
+    if m_prof:
+        return m_prof.group(1)
+
+    m_id = re.search(r"steamcommunity\.com/id/([^/?#]+)", q, re.IGNORECASE)
+    vanity = m_id.group(1) if m_id else q
+
+    if api_key:
+        r = _http.get(
+            "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/",
+            params={"key": api_key, "vanityurl": vanity},
+            timeout=10,
+        )
+        if r.status_code == 200:
+            res = r.json().get("response") or {}
+            if res.get("success") == 1 and res.get("steamid"):
+                return res["steamid"]
+
+    # Fallback via public Steam XML profile
+    r_xml = _http.get(f"https://steamcommunity.com/id/{vanity}", params={"xml": "1"}, timeout=10)
+    if r_xml.status_code == 200:
+        m_xml = re.search(r"<steamID64>(\d{17})</steamID64>", r_xml.text)
+        if m_xml:
+            return m_xml.group(1)
+    return None
+
+
+def _fetch_steam_stats(query: str) -> tuple[str | None, discord.Embed | None]:
+    """Fetch Steam profile summary, owned games, and recent playtime."""
+    api_key = os.getenv("STEAM_API_KEY", "").strip()
+    if not api_key:
+        return "❌ `STEAM_API_KEY` is not set. Get a free key at https://steamcommunity.com/dev/apikey", None
+
+    steam_id = _resolve_steam_id(query, api_key)
+    if not steam_id:
+        return (
+            f"❌ Could not find Steam user `{query}`.\n"
+            "Try your custom URL name, full `steamcommunity.com/...` link, or 17-digit SteamID64.",
+            None,
+        )
+
+    summary_resp = _http.get(
+        "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/",
+        params={"key": api_key, "steamids": steam_id},
+        timeout=10,
+    )
+    if summary_resp.status_code != 200:
+        return f"❌ Steam API returned status {summary_resp.status_code}.", None
+
+    players = (summary_resp.json().get("response") or {}).get("players") or []
+    if not players:
+        return f"❌ Steam profile `{steam_id}` not found.", None
+
+    p = players[0]
+    state_map = {
+        0: "⚫ Offline", 1: "🟢 Online", 2: "🔴 Busy",
+        3: "🟡 Away", 4: "💤 Snooze", 5: "🔄 Looking to trade", 6: "🎮 Looking to play",
+    }
+    status_str = state_map.get(p.get("personastate", 0), "⚫ Offline")
+    if p.get("gameextrainfo"):
+        status_str = f"🎮 Playing **{p['gameextrainfo']}**"
+
+    embed = discord.Embed(
+        title=f"🎮 Steam Profile — {p.get('personaname', steam_id)}",
+        url=p.get("profileurl"),
+        colour=discord.Colour.dark_blue(),
+    )
+    if p.get("avatarfull"):
+        embed.set_thumbnail(url=p["avatarfull"])
+    embed.add_field(name="Status", value=status_str, inline=True)
+
+    if p.get("timecreated"):
+        embed.add_field(name="Account Created", value=f"<t:{int(p['timecreated'])}:D>", inline=True)
+
+    owned_resp = _http.get(
+        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/",
+        params={
+            "key": api_key,
+            "steamid": steam_id,
+            "include_appinfo": 1,
+            "include_played_free_games": 1,
+        },
+        timeout=10,
+    )
+    owned_data = owned_resp.json().get("response") or {} if owned_resp.status_code == 200 else {}
+    games = owned_data.get("games") or []
+    if games:
+        total_hours = sum(g.get("playtime_forever", 0) for g in games) / 60.0
+        embed.add_field(
+            name="📚 Library",
+            value=f"**{owned_data.get('game_count', len(games)):,}** games · **{total_hours:,.0f} hrs** total",
+            inline=True,
+        )
+        top5 = sorted(games, key=lambda g: g.get("playtime_forever", 0), reverse=True)[:5]
+        top_lines = [
+            f"`{i}.` **{g.get('name', 'Unknown')}** — {g.get('playtime_forever', 0) / 60:.1f} hrs"
+            for i, g in enumerate(top5, 1)
+            if g.get("playtime_forever", 0) > 0
+        ]
+        if top_lines:
+            embed.add_field(name="🏆 Most Played", value="\n".join(top_lines), inline=False)
+    else:
+        embed.add_field(name="📚 Library", value="🔒 Game details are private", inline=True)
+
+    recent_resp = _http.get(
+        "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v1/",
+        params={"key": api_key, "steamid": steam_id, "count": 5},
+        timeout=10,
+    )
+    recent_games = (recent_resp.json().get("response") or {}).get("games") or [] if recent_resp.status_code == 200 else []
+    if recent_games:
+        rec_lines = [
+            f"• **{g.get('name', 'Unknown')}** — {g.get('playtime_2weeks', 0) / 60:.1f} hrs (2w)"
+            for g in recent_games
+        ]
+        embed.add_field(name="🕒 Recent Activity", value="\n".join(rec_lines), inline=False)
+
+    embed.set_footer(text=f"SteamID64: {steam_id}")
+    return None, embed
+
+
+async def _stats_response(
+    caller: discord.User | discord.Member,
+    game:   str,
+    player: str | None                    = None,
+    user:   discord.User | discord.Member | None = None,
+) -> tuple[str | None, discord.Embed | None]:
+    """Resolve target player (typed, @mentioned, or caller's linked profile) and fetch stats."""
+    game_key = _resolve_game(game)
+    if not game_key:
+        return f"❌ Unsupported game `{game}`. Supported: {', '.join(SUPPORTED_GAMES.values())}.", None
+
+    target_player = (player or "").strip()
+    if not target_player:
+        target_member = user or caller
+        target_player = _get_user_profiles(target_member.id).get(game_key, "")
+        if not target_player:
+            who = "You haven't" if target_member.id == caller.id else f"**{target_member.display_name}** hasn't"
+            return (
+                f"❌ {who} linked a **{SUPPORTED_GAMES[game_key]}** account yet.\n"
+                f"Use `/link {game_key} <username>` or pass a player name directly.",
+                None,
+            )
+
+    loop = asyncio.get_running_loop()
+    try:
+        if game_key == "fortnite":
+            return await loop.run_in_executor(None, _fetch_fortnite_stats, target_player)
+        return await loop.run_in_executor(None, _fetch_steam_stats, target_player)
+    except Exception as exc:
+        return f"❌ Error fetching {SUPPORTED_GAMES[game_key]} stats: {exc}", None
+
+
+async def _shop_response(search: str | None = None) -> tuple[str | None, discord.Embed | None]:
+    """Async wrapper for Fortnite Item Shop lookup."""
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, _fetch_fortnite_shop, search)
+    except Exception as exc:
+        return f"❌ Error fetching Fortnite Item Shop: {exc}", None
+
+
 def _make_query(text: str) -> str:
     """Return a yt-dlp query: URL unchanged, plain text wrapped as ytsearch1:."""
     t = text.strip()
@@ -423,7 +791,7 @@ def _make_query(text: str) -> str:
 
 
 def _get_quote() -> str:
-    data = requests.get("https://zenquotes.io/api/random", timeout=10).json()
+    data = _http.get("https://zenquotes.io/api/random", timeout=10).json()
     return f"\"{data[0]['q']}\" — {data[0]['a']}"
 
 
@@ -442,6 +810,15 @@ def _resolve_governorate(query: str) -> str | None:
     return None
 
 
+def _cached_prayer_times(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str] | None:
+    """Return today's cached prayer times if already in RAM, else None."""
+    gov = governorate if governorate in EGYPT_GOVERNORATES else DEFAULT_ADHAN_GOV
+    entry = _prayer_cache.get(gov)
+    if entry and entry.get("date") == _cairo_today():
+        return entry["times"]
+    return None
+
+
 def _prayer_times_today(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str]:
     """
     Return {prayer_name: 'HH:MM'} for an Egyptian governorate using the AlAdhan REST API.
@@ -456,7 +833,7 @@ def _prayer_times_today(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str]:
 
     _, _, lat, lon = EGYPT_GOVERNORATES[gov]
     try:
-        resp = requests.get(
+        resp = _http.get(
             "https://api.aladhan.com/v1/timings",
             params={
                 "latitude":       lat,
@@ -491,27 +868,63 @@ def _prayer_mention(guild: discord.Guild) -> str:
 # │  yt-dlp / subprocess helpers                                                │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-def _cookies_args() -> list[str]:
-    return ["--cookies", COOKIES_FILE] if _cookies_ok() else []
+def _ffmpeg_before_options(
+    stream_url:   str,
+    http_headers: dict[str, str] | None = None,
+) -> str:
+    """
+    Build FFmpeg before_options:
+      - -threads 1 prevents FFmpeg from spawning one thread per host core on shared hosts.
+      - Reconnect flags keep direct HTTP(S) audio streams alive across transient drops.
+      - Optional -headers forwards yt-dlp's User-Agent / Referer / cookies to CDN URLs.
+    """
+    parts = ["-threads", "1"]
+    if stream_url.startswith(("http://", "https://")):
+        parts.extend([
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+        ])
+        if http_headers:
+            header_lines = "".join(
+                f"{k}: {v}\r\n"
+                for k, v in http_headers.items()
+                if k.lower() != "accept-encoding"
+                and "\r" not in str(v)
+                and "\n" not in str(v)
+            )
+            if header_lines:
+                parts.extend(["-headers", shlex.quote(header_lines)])
+    return " ".join(parts)
 
 
-def _ffmpeg_cmd(volume: float = 1.0) -> list[str]:
+def _ffmpeg_options(volume: float = 1.0, *, codec: str | None = None) -> str:
     """
-    Build an FFmpeg command that reads audio from stdin and writes s16le PCM
-    to stdout. Volume is applied by the -af volume filter entirely in C,
-    avoiding per-frame Python allocations.
+    Build FFmpeg output options: strip non-audio streams, use fastest Opus
+    complexity when encoding with libopus, and apply volume only when != 100%.
     """
+    parts = ["-vn", "-sn", "-dn"]
+    if codec != "copy":
+        parts.extend(["-compression_level", "0"])
     vol = min(max(volume, 0.0), 2.0)
-    return [
-        "ffmpeg",
-        "-i", "pipe:0",
-        "-af", f"volume={vol:.4f}",
-        "-f", "s16le",
-        "-ar", "48000",
-        "-ac", "2",
-        "-loglevel", "quiet",
-        "pipe:1",
-    ]
+    if abs(vol - 1.0) >= 1e-4:
+        parts.extend(["-af", f"volume={vol:.4f}"])
+    return " ".join(parts)
+
+
+def _local_opus_source(path: str, *, pad_seconds: int = 0) -> discord.FFmpegOpusAudio:
+    """Build a single-threaded FFmpegOpusAudio source for local clips (skips Python Opus encoding)."""
+    opts = _ffmpeg_options()
+    if pad_seconds > 0:
+        opts = f'{opts} -af "apad=pad_dur={pad_seconds}"'
+    # discord.py treats codec="libopus" as streamcopy (-c:a copy); None selects -c:a libopus.
+    return discord.FFmpegOpusAudio(
+        path,
+        codec=None,
+        bitrate=96,
+        before_options="-threads 1",
+        options=opts,
+    )
 
 
 def _yt_update() -> None:
@@ -559,101 +972,126 @@ def _yt_update() -> None:
 # │  YTDLPSource                                                                │
 # │                                                                             │
 # │  Architecture:                                                              │
-# │    yt-dlp stdout ──► (title line read) ──► ffmpeg stdin ──► PCMAudio       │
+# │    short-lived yt-dlp (-f bestaudio/best --dump-single-json) ──► direct URL │
+# │    ──► discord.FFmpegOpusAudio (remuxes Opus directly when possible)        │
 # │                                                                             │
-# │  A single yt-dlp subprocess writes the title as its first stdout line      │
-# │  (via --print %(title)s) then streams audio bytes. We consume the title    │
-# │  line, then hand the file descriptor to ffmpeg as its stdin. This gives    │
-# │  us the track title and audio from ONE subprocess instead of two,          │
-# │  halving the peak child-process memory per !play.                          │
-# │                                                                             │
-# │  FFmpeg never makes HTTP requests (no session-locked 403 errors).          │
+# │  yt-dlp exits as soon as it resolves the direct audio stream URL, so only   │
+# │  a single-threaded FFmpeg process stays alive during playback.              │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-class YTDLPSource(discord.PCMAudio):
-    """PCM audio source: yt-dlp | ffmpeg pipeline."""
+def _ydl_extract(target: str, **extra_opts) -> dict:
+    """Run yt_dlp.YoutubeDL.extract_info in-process without spawning a Python subprocess."""
+    import yt_dlp
+
+    opts = {"quiet": True, "no_warnings": True, **extra_opts}
+    if _cookies_ok():
+        opts["cookiefile"] = COOKIES_FILE
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        data = ydl.extract_info(target, download=False)
+    if not isinstance(data, dict):
+        raise RuntimeError("yt-dlp returned no metadata.")
+    return data
+
+
+class YTDLPSource(discord.FFmpegOpusAudio):
+    """Direct-stream FFmpeg Opus audio source resolved via in-process yt-dlp."""
 
     def __init__(
         self,
-        ytdlp_proc:  subprocess.Popen,
-        ffmpeg_proc: subprocess.Popen,
-        title:       str,
-        url:         str,
+        stream_url:     str,
+        *,
+        title:          str,
+        url:            str,
+        before_options: str,
+        options:        str,
+        codec:          str | None = None,
+        bitrate:        int = 128,
     ) -> None:
-        super().__init__(ffmpeg_proc.stdout)
-        self._ytdlp  = ytdlp_proc
-        self._ffmpeg = ffmpeg_proc
-        self.title   = title
-        self.url     = url
+        super().__init__(
+            stream_url,
+            codec=codec,
+            bitrate=bitrate,
+            before_options=before_options,
+            options=options,
+        )
+        self.title = title
+        self.url   = url
 
     @classmethod
-    async def from_url(cls, query: str, volume: float = 1.0) -> YTDLPSource:
+    async def resolve(cls, query: str) -> dict:
         """
-        Resolve `query` (URL or keyword), extract the title, start the
-        yt-dlp → ffmpeg pipe, and return a ready-to-play source.
-        Everything blocking runs in an executor thread.
+        Resolve `query` (URL or search terms) in-process via yt-dlp
+        using `bestaudio/best` and return track metadata + direct stream URL.
         """
         loop = asyncio.get_running_loop()
 
-        def _spawn() -> tuple[subprocess.Popen, subprocess.Popen, str]:
-            resolved  = _make_query(query)
-            ytdlp_cmd = [
-                sys.executable, "-m", "yt_dlp",
-                "--no-simulate",
-                "--quiet",
-                "--no-warnings",
-                "--format",      "bestaudio/best",
-                "--no-playlist",
-                "--print",       "%(title)s",   # written to stderr when -o - is used
-                "-o",            "-",            # raw audio bytes → stdout
-                *_cookies_args(),
-                resolved,
-            ]
-
-            ytdlp = subprocess.Popen(
-                ytdlp_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+        def _extract() -> dict:
+            data = _ydl_extract(
+                _make_query(query),
+                format="bestaudio[acodec=opus][protocol=https]/bestaudio[acodec=opus]/bestaudio/best",
+                noplaylist=True,
             )
+            if "entries" in data:
+                entries = [e for e in (data.get("entries") or []) if e]
+                if not entries:
+                    raise RuntimeError("No playable audio found.")
+                data = entries[0]
 
-            # With `-o -`, yt-dlp writes --print output to stderr so stdout stays pure media bytes.
-            first_line = ytdlp.stderr.readline().decode("utf-8", errors="replace").strip()
-            if not first_line or first_line.startswith("ERROR:"):
-                rest = ytdlp.stderr.read().decode("utf-8", errors="replace").strip()
-                err_msg = "\n".join(p for p in (first_line, rest) if p) or "yt-dlp failed to resolve audio."
-                try:
-                    ytdlp.kill()
-                    ytdlp.wait(timeout=3)
-                except Exception:
-                    pass
-                raise RuntimeError(err_msg)
+            stream_url = data.get("url")
+            if not stream_url:
+                req_formats = data.get("requested_formats") or []
+                if req_formats:
+                    stream_url = req_formats[0].get("url")
+            if not stream_url:
+                raise RuntimeError("yt-dlp did not return a playable audio stream URL.")
 
-            title = first_line or query
-            # Drain any trailing stderr output so the pipe buffer cannot block yt-dlp.
-            threading.Thread(target=ytdlp.stderr.read, daemon=True).start()
-
-            ffmpeg = subprocess.Popen(
-                _ffmpeg_cmd(volume),
-                stdin=ytdlp.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+            title = data.get("title") or query
+            webpage_url = (
+                data.get("webpage_url")
+                or (query if _is_url(query) else None)
+                or data.get("original_url")
+                or stream_url
             )
-            ytdlp.stdout.close()       # transfer fd ownership to ffmpeg
-            return ytdlp, ffmpeg, title
+            return {
+                "title":        title,
+                "webpage_url":  webpage_url,
+                "stream_url":   stream_url,
+                "http_headers": data.get("http_headers") or {},
+                "acodec":       (data.get("acodec") or "").lower(),
+                "ext":          (data.get("ext") or "").lower(),
+                "abr":          data.get("abr"),
+            }
 
-        ytdlp_proc, ffmpeg_proc, title = await loop.run_in_executor(None, _spawn)
-        return cls(ytdlp_proc, ffmpeg_proc, title, query)
+        return await loop.run_in_executor(None, _extract)
 
-    def cleanup(self) -> None:
-        """Kill ffmpeg first (drains its stdin pipe), then yt-dlp, then super."""
-        for proc in (self._ffmpeg, self._ytdlp):
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
-            except Exception:
-                pass
-        super().cleanup()
+    @classmethod
+    def from_info(cls, info: dict, volume: float = 1.0) -> YTDLPSource:
+        """Build a streaming FFmpegOpusAudio source (copying Opus directly at 100% volume)."""
+        stream_url = info["stream_url"]
+        vol        = min(max(volume, 0.0), 2.0)
+        is_unity   = abs(vol - 1.0) < 1e-4
+        is_opus    = info.get("acodec") == "opus" and info.get("ext") in ("webm", "ogg", "opus")
+        # Pass None when transcoding/filtering so discord.py emits -c:a libopus instead of -c:a copy.
+        codec      = "copy" if (is_unity and is_opus) else None
+
+        raw_abr = info.get("abr")
+        bitrate = int(min(max(raw_abr, 64), 128)) if isinstance(raw_abr, (int, float)) and raw_abr > 0 else 96
+
+        return cls(
+            stream_url,
+            title=info["title"],
+            url=info["webpage_url"],
+            before_options=_ffmpeg_before_options(stream_url, info.get("http_headers")),
+            options=_ffmpeg_options(volume, codec=codec),
+            codec=codec,
+            bitrate=bitrate,
+        )
+
+    @classmethod
+    async def from_url(cls, query: str, volume: float = 1.0) -> YTDLPSource:
+        """Resolve `query` and return a ready-to-play direct FFmpeg stream."""
+        info = await cls.resolve(query)
+        return cls.from_info(info, volume=volume)
 
 
 async def _extract_playlist(url: str, limit: int = MAX_PLAYLIST_TRACKS) -> tuple[str, list[dict]]:
@@ -664,20 +1102,11 @@ async def _extract_playlist(url: str, limit: int = MAX_PLAYLIST_TRACKS) -> tuple
     loop = asyncio.get_running_loop()
 
     def _run() -> tuple[str, list[dict]]:
-        cmd = [
-            sys.executable, "-m", "yt_dlp",
-            "--flat-playlist",
-            "--playlist-end", str(limit),
-            "--dump-single-json",
-            "--no-warnings",
-            *_cookies_args(),
+        data = _ydl_extract(
             url,
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if res.returncode != 0 or not res.stdout.strip():
-            raise RuntimeError((res.stderr or "Failed to load playlist.").strip())
-
-        data = json.loads(res.stdout)
+            extract_flat="in_playlist",
+            playlistend=limit,
+        )
         pl_title = data.get("title") or "Playlist"
         items: list[dict] = []
         for entry in data.get("entries") or []:
@@ -953,34 +1382,37 @@ async def _next_track(guild: discord.Guild, gen: int) -> None:
 
 @bot.event
 async def on_ready() -> None:
+    global _startup_done
     print(f"Logged in as {bot.user}")
-    try:
-        import davey  # type: ignore
-        print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
-    except ImportError:
-        print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
-    if _cookies_ok():
-        print("[yt-dlp] cookies.txt found — authenticated mode active.")
-    else:
-        print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
-        print("         Place 'cookies.txt' next to main.py and restart.")
 
-    hayat_files = _hayat_sound_files()
-    if hayat_files:
-        print(f"[Hayat] {len(hayat_files)} sound file(s) found — random drop-ins active.")
-    else:
-        print("[Hayat] WARNING: no hayat.mp3 or sounds/ files found — drop-ins paused until added.")
+    if not _startup_done:
+        _startup_done = True
+        try:
+            import davey  # type: ignore
+            print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
+        except ImportError:
+            print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
+        if _cookies_ok():
+            print("[yt-dlp] cookies.txt found — authenticated mode active.")
+        else:
+            print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
+            print("         Place 'cookies.txt' next to main.py and restart.")
 
-    try:
-        synced = await bot.tree.sync()
-        names = ", ".join(c.name for c in synced)
-        print(f"[Slash] Synced {len(synced)} application command(s): {names}")
-    except Exception as exc:
-        print(f"[Slash] Sync failed: {exc}")
+        hayat_files = _hayat_sound_files()
+        if hayat_files:
+            print(f"[Hayat] {len(hayat_files)} sound file(s) found — random drop-ins active.")
+        else:
+            print("[Hayat] WARNING: no hayat.mp3 or sounds/ files found — drop-ins paused until added.")
 
-    # Run pip update in a thread; _yt_update uses Popen so pip memory
-    # stays in the child process and is freed on exit (no RSS inflation).
-    asyncio.get_running_loop().run_in_executor(None, _yt_update)
+        try:
+            synced = await bot.tree.sync()
+            names = ", ".join(c.name for c in synced)
+            print(f"[Slash] Synced {len(synced)} application command(s): {names}")
+        except Exception as exc:
+            print(f"[Slash] Sync failed: {exc}")
+
+        if os.getenv("AUTO_UPDATE_YTDLP", "").strip() == "1":
+            asyncio.get_running_loop().run_in_executor(None, _yt_update)
 
     if not check_prayer_times.is_running():
         check_prayer_times.start()
@@ -1048,7 +1480,7 @@ async def on_voice_state_update(
 # │  Background tasks                                                           │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-@tasks.loop(seconds=30)
+@tasks.loop(seconds=60)
 async def check_idle() -> None:
     """Auto-disconnect from voice channels that have been empty for IDLE_TIMEOUT."""
     for guild in bot.guilds:
@@ -1211,7 +1643,11 @@ async def check_prayer_times() -> None:
     loop = asyncio.get_running_loop()
     for guild in bot.guilds:
         st    = _gs(guild.id)
-        times = await loop.run_in_executor(None, _prayer_times_today, st.adhan_gov)
+        if not st.adhan_enabled:
+            continue
+        times = _cached_prayer_times(st.adhan_gov)
+        if times is None:
+            times = await loop.run_in_executor(None, _prayer_times_today, st.adhan_gov)
 
         prayer = next((n for n, t in times.items() if t == time_now), None)
         if prayer is None:
@@ -1253,7 +1689,7 @@ async def _adhan_in_channel(
                     print(f"[Adhan] Playback error {guild.name}/{channel.name}: {err}")
                 bot.loop.call_soon_threadsafe(done.set)
 
-            vc.play(discord.FFmpegPCMAudio(ADHAN_FILE), after=_after)
+            vc.play(_local_opus_source(ADHAN_FILE), after=_after)
             # Timeout prevents a silent ffmpeg crash from hanging the task forever
             await asyncio.wait_for(done.wait(), timeout=ADHAN_TIMEOUT)
 
@@ -1354,13 +1790,7 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             started = asyncio.get_running_loop().time()
             # Pad short clips with 2s of trailing silence so Discord's voice
             # client actually delivers the audio before the stream ends.
-            vc.play(
-                discord.FFmpegPCMAudio(
-                    sound_file,
-                    options='-af "apad=pad_dur=2"',
-                ),
-                after=_after,
-            )
+            vc.play(_local_opus_source(sound_file, pad_seconds=2), after=_after)
             if not test_mode:
                 st.hayat_count += 1
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
@@ -1399,7 +1829,7 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             )
 
 
-@tasks.loop(seconds=30)
+@tasks.loop(seconds=60)
 async def check_hayat() -> None:
     """
     Schedule and trigger random hayat.mp3 voice drop-ins per guild:
@@ -1532,15 +1962,20 @@ async def _do_play(
 
         # ── Single track / search branch ──────────────────────────────────────
         try:
-            source = await YTDLPSource.from_url(query, volume=st.volume)
+            info = await YTDLPSource.resolve(query)
         except Exception as exc:
             await msg.edit(content=_format_ytdlp_error(exc))
             return
 
         if vc.is_playing() or vc.is_paused():
-            st.queue.append({"url": source.url, "title": source.title})
-            source.cleanup()
-            await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {source.title}")
+            st.queue.append({"url": info["webpage_url"], "title": info["title"]})
+            await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {info['title']}")
+            return
+
+        try:
+            source = YTDLPSource.from_info(info, volume=st.volume)
+        except Exception as exc:
+            await msg.edit(content=_format_ytdlp_error(exc))
             return
 
         await _disable_player_controls(st)
@@ -1810,7 +2245,7 @@ def _hayat_status_text(guild_id: int) -> str:
 
 
 def _toggle_hayat(guild_id: int) -> str:
-    """Toggle Hayat auto drop-ins for the guild, persist it, and return status."""
+    """Toggle random voice events for the guild, persist it, and return status."""
     st = _gs(guild_id)
     st.hayat_enabled = not st.hayat_enabled
     if not st.hayat_enabled:
@@ -1819,7 +2254,7 @@ def _toggle_hayat(guild_id: int) -> str:
     _save_guild_settings()
     emoji = "✅" if st.hayat_enabled else "⏸"
     label = "enabled" if st.hayat_enabled else "disabled"
-    return f"{emoji} Hayat auto drop-ins **{label}**.\n{_hayat_status_text(guild_id)}"
+    return f"{emoji} Random events **{label}**.\n{_hayat_status_text(guild_id)}"
 
 
 def _next_prayer_info(times: dict[str, str]) -> tuple[str, str, int] | None:
@@ -1854,6 +2289,8 @@ async def _adhan_time_response(
     governorate:   str | None                 = None,
     channel:       discord.TextChannel | None = None,
     reset_channel: bool                       = False,
+    enabled:       bool | None                = None,
+    toggle:        bool                       = False,
 ) -> tuple[str | None, discord.Embed | None]:
     """
     Shared handler for !adhan-time and /adhan-time.
@@ -1861,6 +2298,14 @@ async def _adhan_time_response(
     """
     st = _gs(guild.id)
     updated_parts: list[str] = []
+
+    if toggle:
+        enabled = not st.adhan_enabled
+    if enabled is not None:
+        st.adhan_enabled = enabled
+        _persisted_settings.setdefault(str(guild.id), {})["adhan_enabled"] = enabled
+        _save_guild_settings()
+        updated_parts.append("Enabled" if enabled else "Disabled")
 
     if governorate is not None and governorate.strip():
         resolved = _resolve_governorate(governorate)
@@ -1925,7 +2370,9 @@ async def _adhan_time_response(
         ch_text = f"{resolved_ch.mention} (auto)"
     else:
         ch_text = "None writable"
-    embed.add_field(name="📢 Announcement Channel", value=ch_text, inline=False)
+    status_text = "✅ Enabled" if st.adhan_enabled else "⏸ Disabled"
+    embed.add_field(name="🔔 Adhan Status", value=status_text, inline=True)
+    embed.add_field(name="📢 Channel", value=ch_text, inline=True)
     embed.set_footer(text=f"Date: {_cairo_today()} · Africa/Cairo")
     return None, embed
 
@@ -1933,13 +2380,22 @@ async def _adhan_time_response(
 @bot.command(name="adhan-time", aliases=["adhantime", "adhan"])
 @commands.guild_only()
 async def cmd_adhan_time(ctx: commands.Context, *, arg: str = "") -> None:
-    """!adhan-time [governorate | #channel | reset] — view or configure Adhan."""
+    """!adhan-time [governorate | #channel | reset | on | off | toggle] — view or configure Adhan."""
     raw = arg.strip()
+    low = raw.lower()
     channel: discord.TextChannel | None = None
     governorate: str | None = None
     reset_channel = False
+    enabled: bool | None = None
+    toggle = False
 
-    if raw.lower() in ("reset", "auto"):
+    if low in ("on", "enable", "enabled"):
+        enabled = True
+    elif low in ("off", "disable", "disabled"):
+        enabled = False
+    elif low == "toggle":
+        toggle = True
+    elif low in ("reset", "auto"):
         reset_channel = True
     elif raw.startswith("<#") and raw.endswith(">") and raw[2:-1].isdigit():
         ch = ctx.guild.get_channel(int(raw[2:-1]))
@@ -1952,7 +2408,12 @@ async def cmd_adhan_time(ctx: commands.Context, *, arg: str = "") -> None:
         governorate = raw
 
     err, embed = await _adhan_time_response(
-        ctx.guild, governorate=governorate, channel=channel, reset_channel=reset_channel
+        ctx.guild,
+        governorate=governorate,
+        channel=channel,
+        reset_channel=reset_channel,
+        enabled=enabled,
+        toggle=toggle,
     )
     if err:
         await ctx.send(err)
@@ -1960,11 +2421,11 @@ async def cmd_adhan_time(ctx: commands.Context, *, arg: str = "") -> None:
         await ctx.send(embed=embed)
 
 
-@bot.command(name="hayat")
+@bot.command(name="random-events", aliases=["randomevents", "randomevent"])
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
-async def cmd_hayat(ctx: commands.Context, action: str = "") -> None:
-    """!hayat [test|toggle] — admin command to test or toggle hayat drop-ins."""
+async def cmd_random_events(ctx: commands.Context, action: str = "") -> None:
+    """!random-events [test|toggle] — admin command to test or toggle random voice events."""
     act = action.strip().lower()
     if act == "test":
         result = await _play_hayat_in_guild(ctx.guild, test_mode=True)
@@ -1972,11 +2433,11 @@ async def cmd_hayat(ctx: commands.Context, action: str = "") -> None:
     elif act == "toggle":
         await ctx.send(_toggle_hayat(ctx.guild.id))
     else:
-        await ctx.send(f"Usage: `!hayat <test|toggle>`\n{_hayat_status_text(ctx.guild.id)}")
+        await ctx.send(f"Usage: `!random-events <test|toggle>`\n{_hayat_status_text(ctx.guild.id)}")
 
 
-@cmd_hayat.error
-async def _cmd_hayat_error(ctx: commands.Context, error: Exception) -> None:
+@cmd_random_events.error
+async def _cmd_random_events_error(ctx: commands.Context, error: Exception) -> None:
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("❌ Administrator permission required.")
     elif isinstance(error, commands.NoPrivateMessage):
@@ -2056,10 +2517,7 @@ async def _play_sfx_in_channel(
                     play_err = err
                 bot.loop.call_soon_threadsafe(done.set)
 
-            vc.play(
-                discord.FFmpegPCMAudio(sound_path, options='-af "apad=pad_dur=2"'),
-                after=_after,
-            )
+            vc.play(_local_opus_source(sound_path, pad_seconds=2), after=_after)
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
             if play_err:
                 return f"❌ Soundboard playback error: {play_err}"
@@ -2205,6 +2663,76 @@ async def cmd_sfx(ctx: commands.Context, *, sound: str = "") -> None:
     await ctx.send(await _play_sfx_in_channel(ctx.guild, ctx.author.voice.channel, path))
 
 
+@bot.command(name="join", aliases=["j", "connect"])
+@commands.guild_only()
+async def cmd_join(ctx: commands.Context) -> None:
+    """!join — make the bot join your current voice channel."""
+    existing = ctx.guild.voice_client
+    already = bool(
+        existing and existing.is_connected()
+        and ctx.author.voice and existing.channel == ctx.author.voice.channel
+    )
+    vc = await _ensure_voice(ctx)
+    if vc:
+        _gs(ctx.guild.id).idle_since = None
+        msg = f"🔊 Already in **{vc.channel.name}**." if already else f"🔊 Joined **{vc.channel.name}**."
+        await ctx.send(msg)
+
+
+@bot.command(name="link")
+async def cmd_link(ctx: commands.Context, game: str = "", *, player: str = "") -> None:
+    """!link <fortnite|steam> <username_or_url> — link a game account to your profile."""
+    if not game or not player.strip():
+        await ctx.send("Usage: `!link <fortnite|steam> <username, Steam vanity, or profile URL>`")
+        return
+    await ctx.send(_set_user_profile(ctx.author.id, game, player))
+
+
+@bot.command(name="unlink")
+async def cmd_unlink(ctx: commands.Context, game: str = "") -> None:
+    """!unlink <fortnite|steam> — remove a linked game account."""
+    if not game:
+        await ctx.send("Usage: `!unlink <fortnite|steam>`")
+        return
+    await ctx.send(_unlink_user_profile(ctx.author.id, game))
+
+
+@bot.command(name="profile")
+async def cmd_profile(ctx: commands.Context, member: discord.Member | None = None) -> None:
+    """!profile [@user] — show linked gaming profiles."""
+    await ctx.send(embed=_profile_embed(member or ctx.author))
+
+
+@bot.command(name="stats")
+async def cmd_stats(ctx: commands.Context, game: str = "", *, player: str = "") -> None:
+    """!stats <fortnite|steam> [player or @user] — show game stats."""
+    if not game:
+        await ctx.send("Usage: `!stats <fortnite|steam> [username or @user]`")
+        return
+
+    mentioned = ctx.message.mentions[0] if ctx.message.mentions else None
+    raw_player = player.strip()
+    if mentioned and re.fullmatch(r"<@!?\d+>", raw_player):
+        err, embed = await _stats_response(ctx.author, game, user=mentioned)
+    else:
+        err, embed = await _stats_response(ctx.author, game, player=raw_player or None)
+
+    if err:
+        await ctx.send(err)
+    else:
+        await ctx.send(embed=embed)
+
+
+@bot.command(name="shop", aliases=["itemshop"])
+async def cmd_shop(ctx: commands.Context, *, search: str = "") -> None:
+    """!shop [search] — show today's Fortnite Item Shop."""
+    err, embed = await _shop_response(search or None)
+    if err:
+        await ctx.send(err)
+    else:
+        await ctx.send(embed=embed)
+
+
 @bot.command(name="help", aliases=["h"])
 async def cmd_help(ctx: commands.Context) -> None:
     """!help — show all available commands."""
@@ -2212,6 +2740,7 @@ async def cmd_help(ctx: commands.Context) -> None:
     embed.add_field(
         name="🎵 Music",
         value=(
+            "`!join` — join your voice channel\n"
             "`!play <URL, playlist, or search>` — play or queue track(s)\n"
             "`!pause` / `!resume` / `!skip` / `!stop`\n"
             "`!queue` — view the queue\n"
@@ -2227,10 +2756,20 @@ async def cmd_help(ctx: commands.Context) -> None:
         inline=False,
     )
     embed.add_field(
+        name="🎮 Gaming",
+        value=(
+            "`!stats <fortnite|steam> [player|@user]` — view game stats\n"
+            "`!link <fortnite|steam> <player>` · `!unlink <game>`\n"
+            "`!profile [@user]` — view linked game profiles\n"
+            "`!shop [search]` — today's Fortnite Item Shop"
+        ),
+        inline=False,
+    )
+    embed.add_field(
         name="✨ Other",
         value=(
             "`!sfx [name]` — soundboard from `sounds/`\n"
-            "`!adhan-time [governorate]` — view or set Adhan governorate\n"
+            "`!adhan-time [governorate|#channel|on|off]` — configure Adhan\n"
             "`!inspire` — random motivational quote\n"
             "`!cookies` — check YouTube cookie status\n"
             "`!help` — show this message"
@@ -2261,6 +2800,23 @@ async def _ensure_voice_interaction(interaction: discord.Interaction) -> discord
     except Exception as exc:
         await interaction.followup.send(f"Could not join voice channel: {exc}")
         return None
+
+
+@bot.tree.command(name="join", description="Make the bot join your current voice channel")
+@app_commands.guild_only()
+async def slash_join(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    existing = interaction.guild.voice_client
+    user_voice = getattr(interaction.user, "voice", None)
+    already = bool(
+        existing and existing.is_connected()
+        and user_voice and existing.channel == user_voice.channel
+    )
+    vc = await _ensure_voice_interaction(interaction)
+    if vc:
+        _gs(interaction.guild.id).idle_since = None
+        msg = f"🔊 Already in **{vc.channel.name}**." if already else f"🔊 Joined **{vc.channel.name}**."
+        await interaction.followup.send(msg)
 
 
 @bot.tree.command(name="play", description="Play or queue a YouTube track (URL or search terms)")
@@ -2418,7 +2974,7 @@ async def slash_inspire(interaction: discord.Interaction) -> None:
     await interaction.followup.send(_get_quote())
 
 
-@bot.tree.command(name="hayat", description="Admin: test or toggle the automatic hayat drop-in")
+@bot.tree.command(name="random-events", description="Admin: test or toggle automatic random voice events")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(action="Action to perform")
@@ -2426,7 +2982,7 @@ async def slash_inspire(interaction: discord.Interaction) -> None:
     app_commands.Choice(name="test",   value="test"),
     app_commands.Choice(name="toggle", value="toggle"),
 ])
-async def slash_hayat(interaction: discord.Interaction, action: str) -> None:
+async def slash_random_events(interaction: discord.Interaction, action: str) -> None:
     if (
         not interaction.guild
         or not isinstance(interaction.user, discord.Member)
@@ -2449,18 +3005,20 @@ async def slash_hayat(interaction: discord.Interaction, action: str) -> None:
 
 @bot.tree.command(
     name="adhan-time",
-    description="View or set the Egyptian governorate and text channel for Adhan",
+    description="View or configure Adhan governorate, channel, and on/off status",
 )
 @app_commands.guild_only()
 @app_commands.describe(
     governorate="Egyptian governorate (leave empty to keep current)",
     channel="Custom text channel for Adhan alerts",
+    enabled="Turn Adhan notifications and voice playback on or off",
     reset_channel="Set True to switch Adhan alerts back to automatic channel selection",
 )
 async def slash_adhan_time(
     interaction:   discord.Interaction,
     governorate:   str | None                 = None,
     channel:       discord.TextChannel | None = None,
+    enabled:       bool | None                = None,
     reset_channel: bool                       = False,
 ) -> None:
     if not interaction.guild:
@@ -2475,6 +3033,7 @@ async def slash_adhan_time(
         governorate=governorate,
         channel=channel,
         reset_channel=reset_channel,
+        enabled=enabled,
     )
     if err:
         await interaction.followup.send(err)
@@ -2618,12 +3177,75 @@ async def slash_fav_delete(interaction: discord.Interaction, name: str) -> None:
 bot.tree.add_command(fav_group)
 
 
+GAME_CHOICES = [
+    app_commands.Choice(name="Fortnite", value="fortnite"),
+    app_commands.Choice(name="Steam",    value="steam"),
+]
+
+
+@bot.tree.command(name="link", description="Link your Fortnite or Steam account to your Discord profile")
+@app_commands.describe(game="Game to link", player="Epic username, Steam vanity name, Steam URL, or SteamID64")
+@app_commands.choices(game=GAME_CHOICES)
+async def slash_link(interaction: discord.Interaction, game: str, player: str) -> None:
+    await interaction.response.send_message(
+        _set_user_profile(interaction.user.id, game, player), ephemeral=True
+    )
+
+
+@bot.tree.command(name="unlink", description="Unlink a saved game account")
+@app_commands.describe(game="Game to unlink")
+@app_commands.choices(game=GAME_CHOICES)
+async def slash_unlink(interaction: discord.Interaction, game: str) -> None:
+    await interaction.response.send_message(
+        _unlink_user_profile(interaction.user.id, game), ephemeral=True
+    )
+
+
+@bot.tree.command(name="profile", description="View linked gaming profiles for yourself or a friend")
+@app_commands.describe(user="Discord member (leave empty for yourself)")
+async def slash_profile(interaction: discord.Interaction, user: discord.User | None = None) -> None:
+    await interaction.response.send_message(embed=_profile_embed(user or interaction.user))
+
+
+@bot.tree.command(name="stats", description="Look up Fortnite or Steam stats")
+@app_commands.describe(
+    game="Game to look up",
+    player="In-game username, Steam URL, or SteamID64 (leave empty to use linked profile)",
+    user="Look up a @friend's linked profile",
+)
+@app_commands.choices(game=GAME_CHOICES)
+async def slash_stats(
+    interaction: discord.Interaction,
+    game:        str,
+    player:      str | None          = None,
+    user:        discord.User | None = None,
+) -> None:
+    await interaction.response.defer()
+    err, embed = await _stats_response(interaction.user, game, player=player, user=user)
+    if err:
+        await interaction.followup.send(err)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
+@bot.tree.command(name="shop", description="Show today's Fortnite Item Shop")
+@app_commands.describe(search="Optional item name to filter by")
+async def slash_shop(interaction: discord.Interaction, search: str | None = None) -> None:
+    await interaction.response.defer()
+    err, embed = await _shop_response(search)
+    if err:
+        await interaction.followup.send(err)
+    else:
+        await interaction.followup.send(embed=embed)
+
+
 @bot.tree.command(name="help", description="Show all available commands")
 async def slash_help(interaction: discord.Interaction) -> None:
     embed = discord.Embed(title="🤖 Bot Commands", colour=discord.Colour.blurple())
     embed.add_field(
         name="🎵 Music",
         value=(
+            "`/join` — join your voice channel\n"
             "`/play <query>` — play or queue track(s) or a playlist\n"
             "`/pause` · `/resume` · `/skip` · `/stop`\n"
             "`/queue` — view the queue\n"
@@ -2638,10 +3260,20 @@ async def slash_help(interaction: discord.Interaction) -> None:
         inline=False,
     )
     embed.add_field(
+        name="🎮 Gaming",
+        value=(
+            "`/stats <game> [player] [user]` — Fortnite or Steam stats\n"
+            "`/link <game> <player>` · `/unlink <game>`\n"
+            "`/profile [user]` — view linked game profiles\n"
+            "`/shop [search]` — today's Fortnite Item Shop"
+        ),
+        inline=False,
+    )
+    embed.add_field(
         name="✨ Other",
         value=(
             "`/sfx [sound]` — soundboard from `sounds/`\n"
-            "`/adhan-time [governorate]` — view or set Adhan governorate\n"
+            "`/adhan-time` — configure Adhan governorate, channel, or toggle\n"
             "`/inspire` — motivational quote\n"
             "`/help` — this message"
         ),
