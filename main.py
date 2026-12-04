@@ -235,6 +235,9 @@ def _gs(guild_id: int) -> GuildState:
 # └─────────────────────────────────────────────────────────────────────────────┘
 
 _prayer_cache: dict[str, dict] = {}   # gov -> {"date": "DD-MM-YYYY", "times": {name: "HH:MM"}}
+_http: requests.Session = requests.Session()
+_sound_files_cache: tuple[float | None, bool, list[str]] | None = None
+_startup_done: bool = False
 
 
 # ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -294,16 +297,27 @@ def _is_playlist_url(text: str) -> bool:
 
 
 def _hayat_sound_files() -> list[str]:
-    """Return all available sound files (hayat.mp3 plus any audio in sounds/)."""
+    """Return all available sound files (hayat.mp3 plus any audio in sounds/), cached by mtime."""
+    global _sound_files_cache
+    hayat_exists = os.path.isfile(HAYAT_FILE)
+    try:
+        dir_mtime = os.path.getmtime(SOUNDS_DIR)
+    except OSError:
+        dir_mtime = None
+
+    if _sound_files_cache and _sound_files_cache[0] == dir_mtime and _sound_files_cache[1] == hayat_exists:
+        return _sound_files_cache[2]
+
     files: list[str] = []
-    if os.path.isfile(HAYAT_FILE):
+    if hayat_exists:
         files.append(HAYAT_FILE)
-    if os.path.isdir(SOUNDS_DIR):
+    if dir_mtime is not None:
         for name in sorted(os.listdir(SOUNDS_DIR)):
             if name.lower().endswith(AUDIO_EXTENSIONS):
                 full = os.path.join(SOUNDS_DIR, name)
                 if os.path.isfile(full):
                     files.append(full)
+    _sound_files_cache = (dir_mtime, hayat_exists, files)
     return files
 
 
@@ -350,7 +364,7 @@ def _clean_song_title(title: str) -> str:
 
 def _fetch_lyrics(query: str) -> tuple[str | None, str | None, str | None]:
     """Query lrclib.net for lyrics; returns (track, artist, lyrics) or (None, None, None)."""
-    resp = requests.get(
+    resp = _http.get(
         "https://lrclib.net/api/search",
         params={"q": _clean_song_title(query)},
         timeout=10,
@@ -499,7 +513,7 @@ def _fetch_fortnite_stats(username: str) -> tuple[str | None, discord.Embed | No
     if not api_key:
         return "❌ `FORTNITE_API_KEY` is not set. Get a free key at https://dash.fortnite-api.com/", None
 
-    resp = requests.get(
+    resp = _http.get(
         "https://fortnite-api.com/v2/stats/br/v2",
         headers={"Authorization": api_key},
         params={"name": username},
@@ -551,7 +565,7 @@ def _fetch_fortnite_stats(username: str) -> tuple[str | None, discord.Embed | No
 
 def _fetch_fortnite_shop(search: str | None = None) -> tuple[str | None, discord.Embed | None]:
     """Fetch today's Fortnite Item Shop from fortnite-api.com (no API key needed)."""
-    resp = requests.get("https://fortnite-api.com/v2/shop", timeout=10)
+    resp = _http.get("https://fortnite-api.com/v2/shop", timeout=10)
     if resp.status_code != 200:
         return f"❌ Could not fetch Fortnite Item Shop (status {resp.status_code}).", None
 
@@ -609,7 +623,7 @@ def _resolve_steam_id(query: str, api_key: str) -> str | None:
     vanity = m_id.group(1) if m_id else q
 
     if api_key:
-        r = requests.get(
+        r = _http.get(
             "https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/",
             params={"key": api_key, "vanityurl": vanity},
             timeout=10,
@@ -620,7 +634,7 @@ def _resolve_steam_id(query: str, api_key: str) -> str | None:
                 return res["steamid"]
 
     # Fallback via public Steam XML profile
-    r_xml = requests.get(f"https://steamcommunity.com/id/{vanity}", params={"xml": "1"}, timeout=10)
+    r_xml = _http.get(f"https://steamcommunity.com/id/{vanity}", params={"xml": "1"}, timeout=10)
     if r_xml.status_code == 200:
         m_xml = re.search(r"<steamID64>(\d{17})</steamID64>", r_xml.text)
         if m_xml:
@@ -642,7 +656,7 @@ def _fetch_steam_stats(query: str) -> tuple[str | None, discord.Embed | None]:
             None,
         )
 
-    summary_resp = requests.get(
+    summary_resp = _http.get(
         "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/",
         params={"key": api_key, "steamids": steam_id},
         timeout=10,
@@ -675,7 +689,7 @@ def _fetch_steam_stats(query: str) -> tuple[str | None, discord.Embed | None]:
     if p.get("timecreated"):
         embed.add_field(name="Account Created", value=f"<t:{int(p['timecreated'])}:D>", inline=True)
 
-    owned_resp = requests.get(
+    owned_resp = _http.get(
         "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/",
         params={
             "key": api_key,
@@ -705,7 +719,7 @@ def _fetch_steam_stats(query: str) -> tuple[str | None, discord.Embed | None]:
     else:
         embed.add_field(name="📚 Library", value="🔒 Game details are private", inline=True)
 
-    recent_resp = requests.get(
+    recent_resp = _http.get(
         "https://api.steampowered.com/IPlayerService/GetRecentlyPlayedGames/v1/",
         params={"key": api_key, "steamid": steam_id, "count": 5},
         timeout=10,
@@ -769,7 +783,7 @@ def _make_query(text: str) -> str:
 
 
 def _get_quote() -> str:
-    data = requests.get("https://zenquotes.io/api/random", timeout=10).json()
+    data = _http.get("https://zenquotes.io/api/random", timeout=10).json()
     return f"\"{data[0]['q']}\" — {data[0]['a']}"
 
 
@@ -788,6 +802,15 @@ def _resolve_governorate(query: str) -> str | None:
     return None
 
 
+def _cached_prayer_times(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str] | None:
+    """Return today's cached prayer times if already in RAM, else None."""
+    gov = governorate if governorate in EGYPT_GOVERNORATES else DEFAULT_ADHAN_GOV
+    entry = _prayer_cache.get(gov)
+    if entry and entry.get("date") == _cairo_today():
+        return entry["times"]
+    return None
+
+
 def _prayer_times_today(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str]:
     """
     Return {prayer_name: 'HH:MM'} for an Egyptian governorate using the AlAdhan REST API.
@@ -802,7 +825,7 @@ def _prayer_times_today(governorate: str = DEFAULT_ADHAN_GOV) -> dict[str, str]:
 
     _, _, lat, lon = EGYPT_GOVERNORATES[gov]
     try:
-        resp = requests.get(
+        resp = _http.get(
             "https://api.aladhan.com/v1/timings",
             params={
                 "latitude":       lat,
@@ -836,10 +859,6 @@ def _prayer_mention(guild: discord.Guild) -> str:
 # ┌─────────────────────────────────────────────────────────────────────────────┐
 # │  yt-dlp / subprocess helpers                                                │
 # └─────────────────────────────────────────────────────────────────────────────┘
-
-def _cookies_args() -> list[str]:
-    return ["--cookies", COOKIES_FILE] if _cookies_ok() else []
-
 
 def _ffmpeg_before_options(
     stream_url:   str,
@@ -880,6 +899,19 @@ def _ffmpeg_options(volume: float = 1.0) -> str:
     if abs(vol - 1.0) < 1e-4:
         return "-vn -sn -dn"
     return f"-vn -sn -dn -af volume={vol:.4f}"
+
+
+def _local_opus_source(path: str, *, pad_seconds: int = 0) -> discord.FFmpegOpusAudio:
+    """Build a single-threaded FFmpegOpusAudio source for local clips (skips Python Opus encoding)."""
+    opts = "-vn -sn -dn"
+    if pad_seconds > 0:
+        opts = f'-vn -sn -dn -af "apad=pad_dur={pad_seconds}"'
+    return discord.FFmpegOpusAudio(
+        path,
+        codec="libopus",
+        before_options="-threads 1",
+        options=opts,
+    )
 
 
 def _yt_update() -> None:
@@ -934,8 +966,22 @@ def _yt_update() -> None:
 # │  a single-threaded FFmpeg process stays alive during playback.              │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
+def _ydl_extract(target: str, **extra_opts) -> dict:
+    """Run yt_dlp.YoutubeDL.extract_info in-process without spawning a Python subprocess."""
+    import yt_dlp
+
+    opts = {"quiet": True, "no_warnings": True, **extra_opts}
+    if _cookies_ok():
+        opts["cookiefile"] = COOKIES_FILE
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        data = ydl.extract_info(target, download=False)
+    if not isinstance(data, dict):
+        raise RuntimeError("yt-dlp returned no metadata.")
+    return data
+
+
 class YTDLPSource(discord.FFmpegOpusAudio):
-    """Direct-stream FFmpeg Opus audio source resolved via short-lived yt-dlp."""
+    """Direct-stream FFmpeg Opus audio source resolved via in-process yt-dlp."""
 
     def __init__(
         self,
@@ -961,27 +1007,17 @@ class YTDLPSource(discord.FFmpegOpusAudio):
     @classmethod
     async def resolve(cls, query: str) -> dict:
         """
-        Resolve `query` (URL or search terms) in a short-lived yt-dlp subprocess
-        using `-f bestaudio/best` and return track metadata + direct stream URL.
+        Resolve `query` (URL or search terms) in-process via yt-dlp
+        using `bestaudio/best` and return track metadata + direct stream URL.
         """
         loop = asyncio.get_running_loop()
 
         def _extract() -> dict:
-            resolved  = _make_query(query)
-            ytdlp_cmd = [
-                sys.executable, "-m", "yt_dlp",
-                "--no-playlist",
-                "--format", "bestaudio/best",
-                "--dump-single-json",
-                "--no-warnings",
-                *_cookies_args(),
-                resolved,
-            ]
-            res = subprocess.run(ytdlp_cmd, capture_output=True, text=True, timeout=30)
-            if res.returncode != 0 or not res.stdout.strip():
-                raise RuntimeError((res.stderr or "yt-dlp failed to resolve audio.").strip())
-
-            data = json.loads(res.stdout)
+            data = _ydl_extract(
+                _make_query(query),
+                format="bestaudio/best",
+                noplaylist=True,
+            )
             if "entries" in data:
                 entries = [e for e in (data.get("entries") or []) if e]
                 if not entries:
@@ -1052,20 +1088,11 @@ async def _extract_playlist(url: str, limit: int = MAX_PLAYLIST_TRACKS) -> tuple
     loop = asyncio.get_running_loop()
 
     def _run() -> tuple[str, list[dict]]:
-        cmd = [
-            sys.executable, "-m", "yt_dlp",
-            "--flat-playlist",
-            "--playlist-end", str(limit),
-            "--dump-single-json",
-            "--no-warnings",
-            *_cookies_args(),
+        data = _ydl_extract(
             url,
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-        if res.returncode != 0 or not res.stdout.strip():
-            raise RuntimeError((res.stderr or "Failed to load playlist.").strip())
-
-        data = json.loads(res.stdout)
+            extract_flat="in_playlist",
+            playlistend=limit,
+        )
         pl_title = data.get("title") or "Playlist"
         items: list[dict] = []
         for entry in data.get("entries") or []:
@@ -1341,34 +1368,37 @@ async def _next_track(guild: discord.Guild, gen: int) -> None:
 
 @bot.event
 async def on_ready() -> None:
+    global _startup_done
     print(f"Logged in as {bot.user}")
-    try:
-        import davey  # type: ignore
-        print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
-    except ImportError:
-        print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
-    if _cookies_ok():
-        print("[yt-dlp] cookies.txt found — authenticated mode active.")
-    else:
-        print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
-        print("         Place 'cookies.txt' next to main.py and restart.")
 
-    hayat_files = _hayat_sound_files()
-    if hayat_files:
-        print(f"[Hayat] {len(hayat_files)} sound file(s) found — random drop-ins active.")
-    else:
-        print("[Hayat] WARNING: no hayat.mp3 or sounds/ files found — drop-ins paused until added.")
+    if not _startup_done:
+        _startup_done = True
+        try:
+            import davey  # type: ignore
+            print(f"[Voice] discord.py {discord.__version__} · davey {davey.__version__} (DAVE E2EE ready)")
+        except ImportError:
+            print(f"[Voice] WARNING: discord.py {discord.__version__} without davey — voice audio may fail!")
+        if _cookies_ok():
+            print("[yt-dlp] cookies.txt found — authenticated mode active.")
+        else:
+            print("[yt-dlp] WARNING: no cookies.txt — YouTube may block playback.")
+            print("         Place 'cookies.txt' next to main.py and restart.")
 
-    try:
-        synced = await bot.tree.sync()
-        names = ", ".join(c.name for c in synced)
-        print(f"[Slash] Synced {len(synced)} application command(s): {names}")
-    except Exception as exc:
-        print(f"[Slash] Sync failed: {exc}")
+        hayat_files = _hayat_sound_files()
+        if hayat_files:
+            print(f"[Hayat] {len(hayat_files)} sound file(s) found — random drop-ins active.")
+        else:
+            print("[Hayat] WARNING: no hayat.mp3 or sounds/ files found — drop-ins paused until added.")
 
-    # Run pip update in a thread; _yt_update uses Popen so pip memory
-    # stays in the child process and is freed on exit (no RSS inflation).
-    asyncio.get_running_loop().run_in_executor(None, _yt_update)
+        try:
+            synced = await bot.tree.sync()
+            names = ", ".join(c.name for c in synced)
+            print(f"[Slash] Synced {len(synced)} application command(s): {names}")
+        except Exception as exc:
+            print(f"[Slash] Sync failed: {exc}")
+
+        if os.getenv("AUTO_UPDATE_YTDLP", "").strip() == "1":
+            asyncio.get_running_loop().run_in_executor(None, _yt_update)
 
     if not check_prayer_times.is_running():
         check_prayer_times.start()
@@ -1436,7 +1466,7 @@ async def on_voice_state_update(
 # │  Background tasks                                                           │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-@tasks.loop(seconds=30)
+@tasks.loop(seconds=60)
 async def check_idle() -> None:
     """Auto-disconnect from voice channels that have been empty for IDLE_TIMEOUT."""
     for guild in bot.guilds:
@@ -1601,7 +1631,9 @@ async def check_prayer_times() -> None:
         st    = _gs(guild.id)
         if not st.adhan_enabled:
             continue
-        times = await loop.run_in_executor(None, _prayer_times_today, st.adhan_gov)
+        times = _cached_prayer_times(st.adhan_gov)
+        if times is None:
+            times = await loop.run_in_executor(None, _prayer_times_today, st.adhan_gov)
 
         prayer = next((n for n, t in times.items() if t == time_now), None)
         if prayer is None:
@@ -1643,14 +1675,7 @@ async def _adhan_in_channel(
                     print(f"[Adhan] Playback error {guild.name}/{channel.name}: {err}")
                 bot.loop.call_soon_threadsafe(done.set)
 
-            vc.play(
-                discord.FFmpegPCMAudio(
-                    ADHAN_FILE,
-                    before_options="-threads 1",
-                    options="-vn -sn -dn",
-                ),
-                after=_after,
-            )
+            vc.play(_local_opus_source(ADHAN_FILE), after=_after)
             # Timeout prevents a silent ffmpeg crash from hanging the task forever
             await asyncio.wait_for(done.wait(), timeout=ADHAN_TIMEOUT)
 
@@ -1751,14 +1776,7 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             started = asyncio.get_running_loop().time()
             # Pad short clips with 2s of trailing silence so Discord's voice
             # client actually delivers the audio before the stream ends.
-            vc.play(
-                discord.FFmpegPCMAudio(
-                    sound_file,
-                    before_options="-threads 1",
-                    options='-vn -sn -dn -af "apad=pad_dur=2"',
-                ),
-                after=_after,
-            )
+            vc.play(_local_opus_source(sound_file, pad_seconds=2), after=_after)
             if not test_mode:
                 st.hayat_count += 1
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
@@ -1797,7 +1815,7 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             )
 
 
-@tasks.loop(seconds=30)
+@tasks.loop(seconds=60)
 async def check_hayat() -> None:
     """
     Schedule and trigger random hayat.mp3 voice drop-ins per guild:
@@ -2485,14 +2503,7 @@ async def _play_sfx_in_channel(
                     play_err = err
                 bot.loop.call_soon_threadsafe(done.set)
 
-            vc.play(
-                discord.FFmpegPCMAudio(
-                    sound_path,
-                    before_options="-threads 1",
-                    options='-vn -sn -dn -af "apad=pad_dur=2"',
-                ),
-                after=_after,
-            )
+            vc.play(_local_opus_source(sound_path, pad_seconds=2), after=_after)
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
             if play_err:
                 return f"❌ Soundboard playback error: {play_err}"
