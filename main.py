@@ -898,13 +898,13 @@ def _ffmpeg_before_options(
     return " ".join(parts)
 
 
-def _ffmpeg_options(volume: float = 1.0, *, codec: str = "libopus") -> str:
+def _ffmpeg_options(volume: float = 1.0, *, codec: str | None = None) -> str:
     """
     Build FFmpeg output options: strip non-audio streams, use fastest Opus
     complexity when encoding with libopus, and apply volume only when != 100%.
     """
     parts = ["-vn", "-sn", "-dn"]
-    if codec == "libopus":
+    if codec != "copy":
         parts.extend(["-compression_level", "0"])
     vol = min(max(volume, 0.0), 2.0)
     if abs(vol - 1.0) >= 1e-4:
@@ -914,12 +914,13 @@ def _ffmpeg_options(volume: float = 1.0, *, codec: str = "libopus") -> str:
 
 def _local_opus_source(path: str, *, pad_seconds: int = 0) -> discord.FFmpegOpusAudio:
     """Build a single-threaded FFmpegOpusAudio source for local clips (skips Python Opus encoding)."""
-    opts = "-vn -sn -dn -compression_level 0"
+    opts = _ffmpeg_options()
     if pad_seconds > 0:
-        opts = f'-vn -sn -dn -compression_level 0 -af "apad=pad_dur={pad_seconds}"'
+        opts = f'{opts} -af "apad=pad_dur={pad_seconds}"'
+    # discord.py treats codec="libopus" as streamcopy (-c:a copy); None selects -c:a libopus.
     return discord.FFmpegOpusAudio(
         path,
-        codec="libopus",
+        codec=None,
         bitrate=96,
         before_options="-threads 1",
         options=opts,
@@ -1003,7 +1004,7 @@ class YTDLPSource(discord.FFmpegOpusAudio):
         url:            str,
         before_options: str,
         options:        str,
-        codec:          str = "libopus",
+        codec:          str | None = None,
         bitrate:        int = 128,
     ) -> None:
         super().__init__(
@@ -1070,7 +1071,8 @@ class YTDLPSource(discord.FFmpegOpusAudio):
         vol        = min(max(volume, 0.0), 2.0)
         is_unity   = abs(vol - 1.0) < 1e-4
         is_opus    = info.get("acodec") == "opus" and info.get("ext") in ("webm", "ogg", "opus")
-        codec      = "copy" if (is_unity and is_opus) else "libopus"
+        # Pass None when transcoding/filtering so discord.py emits -c:a libopus instead of -c:a copy.
+        codec      = "copy" if (is_unity and is_opus) else None
 
         raw_abr = info.get("abr")
         bitrate = int(min(max(raw_abr, 64), 128)) if isinstance(raw_abr, (int, float)) and raw_abr > 0 else 96
