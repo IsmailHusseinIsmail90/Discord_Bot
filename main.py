@@ -37,6 +37,7 @@ import json
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -840,23 +841,45 @@ def _cookies_args() -> list[str]:
     return ["--cookies", COOKIES_FILE] if _cookies_ok() else []
 
 
-def _ffmpeg_cmd(volume: float = 1.0) -> list[str]:
+def _ffmpeg_before_options(
+    stream_url:   str,
+    http_headers: dict[str, str] | None = None,
+) -> str:
     """
-    Build an FFmpeg command that reads audio from stdin and writes s16le PCM
-    to stdout. Volume is applied by the -af volume filter entirely in C,
-    avoiding per-frame Python allocations.
+    Build FFmpeg before_options:
+      - -threads 1 prevents FFmpeg from spawning one thread per host core on shared hosts.
+      - Reconnect flags keep direct HTTP(S) audio streams alive across transient drops.
+      - Optional -headers forwards yt-dlp's User-Agent / Referer / cookies to CDN URLs.
+    """
+    parts = ["-threads", "1"]
+    if stream_url.startswith(("http://", "https://")):
+        parts.extend([
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+        ])
+        if http_headers:
+            header_lines = "".join(
+                f"{k}: {v}\r\n"
+                for k, v in http_headers.items()
+                if k.lower() != "accept-encoding"
+                and "\r" not in str(v)
+                and "\n" not in str(v)
+            )
+            if header_lines:
+                parts.extend(["-headers", shlex.quote(header_lines)])
+    return " ".join(parts)
+
+
+def _ffmpeg_options(volume: float = 1.0) -> str:
+    """
+    Build FFmpeg output options: strip non-audio streams and apply volume in C
+    only when it differs from 100%.
     """
     vol = min(max(volume, 0.0), 2.0)
-    return [
-        "ffmpeg",
-        "-i", "pipe:0",
-        "-af", f"volume={vol:.4f}",
-        "-f", "s16le",
-        "-ar", "48000",
-        "-ac", "2",
-        "-loglevel", "quiet",
-        "pipe:1",
-    ]
+    if abs(vol - 1.0) < 1e-4:
+        return "-vn -sn -dn"
+    return f"-vn -sn -dn -af volume={vol:.4f}"
 
 
 def _yt_update() -> None:
@@ -904,101 +927,121 @@ def _yt_update() -> None:
 # │  YTDLPSource                                                                │
 # │                                                                             │
 # │  Architecture:                                                              │
-# │    yt-dlp stdout ──► (title line read) ──► ffmpeg stdin ──► PCMAudio       │
+# │    short-lived yt-dlp (-f bestaudio/best --dump-single-json) ──► direct URL │
+# │    ──► discord.FFmpegOpusAudio (remuxes Opus directly when possible)        │
 # │                                                                             │
-# │  A single yt-dlp subprocess writes the title as its first stdout line      │
-# │  (via --print %(title)s) then streams audio bytes. We consume the title    │
-# │  line, then hand the file descriptor to ffmpeg as its stdin. This gives    │
-# │  us the track title and audio from ONE subprocess instead of two,          │
-# │  halving the peak child-process memory per !play.                          │
-# │                                                                             │
-# │  FFmpeg never makes HTTP requests (no session-locked 403 errors).          │
+# │  yt-dlp exits as soon as it resolves the direct audio stream URL, so only   │
+# │  a single-threaded FFmpeg process stays alive during playback.              │
 # └─────────────────────────────────────────────────────────────────────────────┘
 
-class YTDLPSource(discord.PCMAudio):
-    """PCM audio source: yt-dlp | ffmpeg pipeline."""
+class YTDLPSource(discord.FFmpegOpusAudio):
+    """Direct-stream FFmpeg Opus audio source resolved via short-lived yt-dlp."""
 
     def __init__(
         self,
-        ytdlp_proc:  subprocess.Popen,
-        ffmpeg_proc: subprocess.Popen,
-        title:       str,
-        url:         str,
+        stream_url:     str,
+        *,
+        title:          str,
+        url:            str,
+        before_options: str,
+        options:        str,
+        codec:          str = "libopus",
+        bitrate:        int = 128,
     ) -> None:
-        super().__init__(ffmpeg_proc.stdout)
-        self._ytdlp  = ytdlp_proc
-        self._ffmpeg = ffmpeg_proc
-        self.title   = title
-        self.url     = url
+        super().__init__(
+            stream_url,
+            codec=codec,
+            bitrate=bitrate,
+            before_options=before_options,
+            options=options,
+        )
+        self.title = title
+        self.url   = url
 
     @classmethod
-    async def from_url(cls, query: str, volume: float = 1.0) -> YTDLPSource:
+    async def resolve(cls, query: str) -> dict:
         """
-        Resolve `query` (URL or keyword), extract the title, start the
-        yt-dlp → ffmpeg pipe, and return a ready-to-play source.
-        Everything blocking runs in an executor thread.
+        Resolve `query` (URL or search terms) in a short-lived yt-dlp subprocess
+        using `-f bestaudio/best` and return track metadata + direct stream URL.
         """
         loop = asyncio.get_running_loop()
 
-        def _spawn() -> tuple[subprocess.Popen, subprocess.Popen, str]:
+        def _extract() -> dict:
             resolved  = _make_query(query)
             ytdlp_cmd = [
                 sys.executable, "-m", "yt_dlp",
-                "--no-simulate",
-                "--quiet",
-                "--no-warnings",
-                "--format",      "bestaudio/best",
                 "--no-playlist",
-                "--print",       "%(title)s",   # written to stderr when -o - is used
-                "-o",            "-",            # raw audio bytes → stdout
+                "--format", "bestaudio/best",
+                "--dump-single-json",
+                "--no-warnings",
                 *_cookies_args(),
                 resolved,
             ]
+            res = subprocess.run(ytdlp_cmd, capture_output=True, text=True, timeout=30)
+            if res.returncode != 0 or not res.stdout.strip():
+                raise RuntimeError((res.stderr or "yt-dlp failed to resolve audio.").strip())
 
-            ytdlp = subprocess.Popen(
-                ytdlp_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            data = json.loads(res.stdout)
+            if "entries" in data:
+                entries = [e for e in (data.get("entries") or []) if e]
+                if not entries:
+                    raise RuntimeError("No playable audio found.")
+                data = entries[0]
+
+            stream_url = data.get("url")
+            if not stream_url:
+                req_formats = data.get("requested_formats") or []
+                if req_formats:
+                    stream_url = req_formats[0].get("url")
+            if not stream_url:
+                raise RuntimeError("yt-dlp did not return a playable audio stream URL.")
+
+            title = data.get("title") or query
+            webpage_url = (
+                data.get("webpage_url")
+                or (query if _is_url(query) else None)
+                or data.get("original_url")
+                or stream_url
             )
+            return {
+                "title":        title,
+                "webpage_url":  webpage_url,
+                "stream_url":   stream_url,
+                "http_headers": data.get("http_headers") or {},
+                "acodec":       (data.get("acodec") or "").lower(),
+                "ext":          (data.get("ext") or "").lower(),
+                "abr":          data.get("abr"),
+            }
 
-            # With `-o -`, yt-dlp writes --print output to stderr so stdout stays pure media bytes.
-            first_line = ytdlp.stderr.readline().decode("utf-8", errors="replace").strip()
-            if not first_line or first_line.startswith("ERROR:"):
-                rest = ytdlp.stderr.read().decode("utf-8", errors="replace").strip()
-                err_msg = "\n".join(p for p in (first_line, rest) if p) or "yt-dlp failed to resolve audio."
-                try:
-                    ytdlp.kill()
-                    ytdlp.wait(timeout=3)
-                except Exception:
-                    pass
-                raise RuntimeError(err_msg)
+        return await loop.run_in_executor(None, _extract)
 
-            title = first_line or query
-            # Drain any trailing stderr output so the pipe buffer cannot block yt-dlp.
-            threading.Thread(target=ytdlp.stderr.read, daemon=True).start()
+    @classmethod
+    def from_info(cls, info: dict, volume: float = 1.0) -> YTDLPSource:
+        """Build a streaming FFmpegOpusAudio source (copying Opus directly at 100% volume)."""
+        stream_url = info["stream_url"]
+        vol        = min(max(volume, 0.0), 2.0)
+        is_unity   = abs(vol - 1.0) < 1e-4
+        is_opus    = info.get("acodec") == "opus" and info.get("ext") in ("webm", "ogg", "opus")
+        codec      = "copy" if (is_unity and is_opus) else "libopus"
 
-            ffmpeg = subprocess.Popen(
-                _ffmpeg_cmd(volume),
-                stdin=ytdlp.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            ytdlp.stdout.close()       # transfer fd ownership to ffmpeg
-            return ytdlp, ffmpeg, title
+        raw_abr = info.get("abr")
+        bitrate = int(min(max(raw_abr, 64), 256)) if isinstance(raw_abr, (int, float)) and raw_abr > 0 else 128
 
-        ytdlp_proc, ffmpeg_proc, title = await loop.run_in_executor(None, _spawn)
-        return cls(ytdlp_proc, ffmpeg_proc, title, query)
+        return cls(
+            stream_url,
+            title=info["title"],
+            url=info["webpage_url"],
+            before_options=_ffmpeg_before_options(stream_url, info.get("http_headers")),
+            options=_ffmpeg_options(volume),
+            codec=codec,
+            bitrate=bitrate,
+        )
 
-    def cleanup(self) -> None:
-        """Kill ffmpeg first (drains its stdin pipe), then yt-dlp, then super."""
-        for proc in (self._ffmpeg, self._ytdlp):
-            try:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3)
-            except Exception:
-                pass
-        super().cleanup()
+    @classmethod
+    async def from_url(cls, query: str, volume: float = 1.0) -> YTDLPSource:
+        """Resolve `query` and return a ready-to-play direct FFmpeg stream."""
+        info = await cls.resolve(query)
+        return cls.from_info(info, volume=volume)
 
 
 async def _extract_playlist(url: str, limit: int = MAX_PLAYLIST_TRACKS) -> tuple[str, list[dict]]:
@@ -1600,7 +1643,14 @@ async def _adhan_in_channel(
                     print(f"[Adhan] Playback error {guild.name}/{channel.name}: {err}")
                 bot.loop.call_soon_threadsafe(done.set)
 
-            vc.play(discord.FFmpegPCMAudio(ADHAN_FILE), after=_after)
+            vc.play(
+                discord.FFmpegPCMAudio(
+                    ADHAN_FILE,
+                    before_options="-threads 1",
+                    options="-vn -sn -dn",
+                ),
+                after=_after,
+            )
             # Timeout prevents a silent ffmpeg crash from hanging the task forever
             await asyncio.wait_for(done.wait(), timeout=ADHAN_TIMEOUT)
 
@@ -1704,7 +1754,8 @@ async def _play_hayat_in_guild(guild: discord.Guild, *, test_mode: bool = False)
             vc.play(
                 discord.FFmpegPCMAudio(
                     sound_file,
-                    options='-af "apad=pad_dur=2"',
+                    before_options="-threads 1",
+                    options='-vn -sn -dn -af "apad=pad_dur=2"',
                 ),
                 after=_after,
             )
@@ -1879,15 +1930,20 @@ async def _do_play(
 
         # ── Single track / search branch ──────────────────────────────────────
         try:
-            source = await YTDLPSource.from_url(query, volume=st.volume)
+            info = await YTDLPSource.resolve(query)
         except Exception as exc:
             await msg.edit(content=_format_ytdlp_error(exc))
             return
 
         if vc.is_playing() or vc.is_paused():
-            st.queue.append({"url": source.url, "title": source.title})
-            source.cleanup()
-            await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {source.title}")
+            st.queue.append({"url": info["webpage_url"], "title": info["title"]})
+            await msg.edit(content=f"📋 Queued at position **{len(st.queue)}**: {info['title']}")
+            return
+
+        try:
+            source = YTDLPSource.from_info(info, volume=st.volume)
+        except Exception as exc:
+            await msg.edit(content=_format_ytdlp_error(exc))
             return
 
         await _disable_player_controls(st)
@@ -2430,7 +2486,11 @@ async def _play_sfx_in_channel(
                 bot.loop.call_soon_threadsafe(done.set)
 
             vc.play(
-                discord.FFmpegPCMAudio(sound_path, options='-af "apad=pad_dur=2"'),
+                discord.FFmpegPCMAudio(
+                    sound_path,
+                    before_options="-threads 1",
+                    options='-vn -sn -dn -af "apad=pad_dur=2"',
+                ),
                 after=_after,
             )
             await asyncio.wait_for(done.wait(), timeout=HAYAT_TIMEOUT)
